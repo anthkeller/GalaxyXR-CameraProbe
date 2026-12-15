@@ -1,0 +1,1 @@
+Galaxy XR Camera Probe. Grant camera permission and run each test in foreground for 12 seconds. Samples are grayscale PGM. Retrieve report: adb shell run-as com.anthkeller.xrcameraprobe cat files/report.txt. Source not yet device tested.
