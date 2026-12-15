@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.22.1)
+project(xrcloud)
+add_library(xrcloud SHARED cloud.cpp)
+target_compile_features(xrcloud PRIVATE cxx_std_17)
+target_compile_options(xrcloud PRIVATE -O3)
