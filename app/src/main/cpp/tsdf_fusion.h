@@ -12,7 +12,7 @@
 namespace tsdf {
 using hybrid::V;
 constexpr float spacing=.02f, truncation=.06f;
-constexpr size_t maxSeeds=500000,maxNodes=2000000,maxVertices=1200000,maxFaces=2200000;
+constexpr size_t maxSeeds=750000,maxNodes=3000000,maxVertices=1200000,maxFaces=2200000;
 using Seeds=std::unordered_set<uint64_t>;
 struct Grid {int x,y,z;};
 inline Grid unpack(uint64_t k){

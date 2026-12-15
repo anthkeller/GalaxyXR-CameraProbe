@@ -1,5 +1,30 @@
 # GalaxyXR-CameraProbe
 
+## V4.9: extended scanning and combined surface exports
+
+Start **V4.9 Room scan (60 sec)** for a balanced room capture. **Extended scan (90 sec)** is intended for additional angles or larger spaces; **Quick scan (30 sec)** keeps the previous duration available. Stay seated and look around slowly with passthrough visible, keep the app in focus, and wait for reconstruction to finish. Export the native mesh ZIP only if you choose to share the room geometry.
+
+| Capture | Raw 1 cm voxel cap | Stereo keyframe pair cap | Retained buffer budget |
+|---|---:|---:|---:|
+| 30 seconds | 3,000,000 | 30 | 32 MiB |
+| 60 seconds | 4,500,000 | 48 | 64 MiB |
+| 90 seconds | 5,000,000 | 64 | 80 MiB |
+
+Actual retained keyframe count depends on depth cadence, stream availability and buffer sizes. The frame interval is derived from total duration and available byte budget to distribute keyframes over the full recording, rather than using up the whole budget early. The sparse TSDF budget is 750k seed bins and 3M lattice nodes. Larger captures may require more memory, processing time and archive storage; these limits are experimental and are reported, not promises of full retention.
+
+- Preserves all V4.8 outputs and adds **combined_height.ply** (blue low/red high), **combined_provenance.ply** (cyan depth fusion, gold native gap geometry) and **combined_semantic.ply** (floor/ceiling/wall/table labels supplied by the runtime for native vertices; other/unlabeled depth is gray). No photographic colors or speculative semantic labeling.
+- Keeps the TSDF surface intact, screens native triangles with an exact triangle-distance BVH at their three corners and centroid (7 cm exclusion), rejects repeated free-space contradictions, and subdivides partially covered native faces once to preserve additional seam-adjacent detail. This is a sample-based proximity test, not a proof of non-overlap.
+- Original coordinates are preserved. Midpoints are interpolated on existing native triangles only. Seam gaps, T-junctions, disconnected components and possible duplicate or misaligned surfaces remain; the output is not stitched, watertight, calibrated for dimensional accuracy or suitable for direct printing.
+- On failure, preceding raw, hybrid and TSDF outputs remain available. Reconstruction is cancellable and bounded.
+
+Host replay of the latest V4.8 device capture: 270,794 original TSDF triangles, 46,452 screened native gap triangles, 317,246 combined triangles. 3,942 partially covered native faces were subdivided, and 2,283 candidate triangles were rejected on free-space evidence. Approximate triangle area was 11.04 m² depth-derived plus 38.74 m² native fallback (sum of faces, not unique room surface coverage). Device execution of V4.9's longer captures remains to be tested.
+
+Host tests:
+```sh
+g++ -std=c++17 -O2 -Wall -Wextra -Werror -Iapp/src/main/cpp tools/test_room_mesh.cpp -o /tmp/test_room_mesh
+/tmp/test_room_mesh
+```
+
 ## V4.8: bounded depth-derived volumetric reconstruction (experimental)
 
 Choose **V4.8 Volumetric + hybrid capture (30 sec)**, remain seated and slowly scan the room, then wait for processing and export **Export native mesh ZIP**. The original V4.7 outputs are preserved.

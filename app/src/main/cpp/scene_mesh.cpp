@@ -7,6 +7,7 @@
 #include "android_depth_compat.h"
 #include "hybrid_fusion.h"
 #include "tsdf_fusion.h"
+#include "room_mesh.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -127,7 +128,14 @@ static void writeMesh(const std::string& dir,const Capture& cap,std::ofstream& l
 
 struct DepthCell { double sx=0,sy=0,sz=0,weight=0;uint32_t left=0,right=0; uint8_t accepted=0; };
 struct DepthCapture {
- static constexpr size_t maxPoints=3000000;
+ int scanSeconds=30;
+ size_t pointLimit=3000000,pairLimit=30;
+ uint64_t rawLimit=32ULL*1024*1024;
+ void configure(int seconds){
+  scanSeconds=seconds;
+  if(seconds>=90){pointLimit=5000000;pairLimit=64;rawLimit=80ULL*1024*1024;}
+  else if(seconds>=60){pointLimit=4500000;pairLimit=48;rawLimit=64ULL*1024*1024;}
+ }
  static constexpr float voxel=.01f;
  static constexpr uint8_t threshold=128;
  XrDepthSwapchainANDROID chain=XR_NULL_HANDLE;
@@ -247,7 +255,11 @@ struct DepthCapture {
   uint64_t frame=frames++;
   const auto now=Clock::now();
   uint64_t pairBytes=2*pixels*(4*uint64_t(!!im.rawDepthImage)+uint64_t(!!im.rawDepthConfidenceImage)+4*uint64_t(!!im.smoothDepthImage)+uint64_t(!!im.smoothDepthConfidenceImage));
-  bool save=ar.exposureTimestamp!=0&&savedPairs<30&&savedBytes+pairBytes<=32ULL*1024*1024&&(savedPairs==0||now-lastSaved>=std::chrono::seconds(1));
+  const uint64_t boundedPairs=pairBytes?std::min<uint64_t>(pairLimit,rawLimit/pairBytes):0;
+  // Spread available keyframes over the full requested duration, including
+  // when the runtime supplies both raw and smooth depth buffers.
+  const auto keyInterval=std::chrono::milliseconds((1000ULL*scanSeconds+std::max<uint64_t>(1,boundedPairs)-1)/std::max<uint64_t>(1,boundedPairs));
+  bool save=ar.exposureTimestamp!=0&&savedPairs<boundedPairs&&savedBytes+pairBytes<=rawLimit&&(savedPairs==0||now-lastSaved>=keyInterval);
   hybrid::Pair keyframe;
   // The runtime owns the images. Consume or copy them before the next acquire.
   for(int eye=0;eye<2;eye++){
@@ -277,7 +289,7 @@ struct DepthCapture {
     uint64_t k=key(int64_t(std::floor(w.x/voxel)),int64_t(std::floor(w.y/voxel)),int64_t(std::floor(w.z/voxel)));
     auto it=voxels.find(k);
     if(it==voxels.end()){
-     if(voxels.size()>=maxPoints){++dropped;continue;}
+     if(voxels.size()>=pointLimit){++dropped;continue;}
      it=voxels.try_emplace(k).first;
     }
     auto& a=it->second;
@@ -330,7 +342,7 @@ struct DepthCapture {
 // Mesh and depth stay in the original shared LOCAL coordinate system.
 static hybrid::V hv(XrVector3f p){return {p.x,p.y,p.z};}
 static hybrid::V cellPoint(const DepthCell& c){return {float(c.sx/c.weight),float(c.sy/c.weight),float(c.sz/c.weight)};}
-static void writeTsdf(const std::string& dir,DepthCapture& depth,std::ofstream& log){
+static void writeTsdf(const std::string& dir,const Capture& mesh,DepthCapture& depth,std::ofstream& log){
  auto begin=Clock::now();
  if(cancelled||depth.validation.size()<2){log<<"TSDF skipped: cancelled or fewer than two keyframes\n";return;}
  tsdf::Seeds seeds;seeds.reserve(200000);
@@ -351,6 +363,31 @@ static void writeTsdf(const std::string& dir,DepthCapture& depth,std::ofstream& 
     <<" surfaceVertices="<<surface.vertices.size()<<" triangles="<<surface.faces.size()
     <<" reconstructionMs="<<std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-begin).count()
     <<"; depth-derived zero crossings; no native triangle snapping; no pose correction; not watertight\n";log.flush();
+ try{
+  auto combineStart=Clock::now();
+  room::NativeMesh native;
+  native.vertices.reserve(mesh.vertices);native.labels.reserve(mesh.vertices);native.faces.reserve(mesh.indices/3);
+  for(const auto& m:mesh.meshes){
+   uint32_t offset=uint32_t(native.vertices.size());
+   for(auto p:m.vertices)native.vertices.push_back(hv(p));
+   native.labels.insert(native.labels.end(),m.labels.begin(),m.labels.end());
+   for(size_t i=0;i<m.indices.size();i+=3)native.faces.push_back({offset+m.indices[i],offset+m.indices[i+1],offset+m.indices[i+2]});
+  }
+  auto merged=room::combine(surface,native,depth.validation,[]{return cancelled.load();});
+  if(cancelled)throw tsdf::Cancelled();
+  auto bounds=room::heightBounds(merged);
+  room::write(dir+"/combined_height.ply",merged,room::ColorMode::Height,bounds);
+  room::write(dir+"/combined_provenance.ply",merged,room::ColorMode::Source,bounds);
+  room::write(dir+"/combined_semantic.ply",merged,room::ColorMode::Semantic,bounds);
+  log<<"Combined mesh: vertices="<<merged.vertices.size()<<" triangles="<<merged.faces.size()
+     <<" depthTriangles="<<merged.depthFaces<<" nativeGapTriangles="<<merged.nativeFaces
+     <<" overlapRejected="<<merged.overlapRejected<<" partiallyCoveredSplit="<<merged.split
+     <<" freeSpaceRejected="<<merged.conflictRejected<<" degenerateSkipped="<<merged.degenerate
+     <<" depthAreaM2="<<merged.detailArea<<" nativeGapAreaM2="<<merged.nativeArea
+     <<" heightLowM="<<bounds.first<<" heightHighM="<<bounds.second
+     <<" processingMs="<<std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-combineStart).count()
+     <<"; 7cm proximity exclusion on sampled native faces, one subdivision at partial overlap, native labels only, no alignment correction or seam stitching\n";log.flush();
+ }catch(const std::exception& e){log<<"Combined mesh unavailable; TSDF and original exports retained: "<<e.what()<<"\n";log.flush();}
 }
 static void writeHybrid(const std::string& dir,const Capture& mesh,DepthCapture& depth,std::ofstream& log){
  if(depth.validation.empty()||depth.voxels.empty()){log<<"Hybrid fusion skipped: no usable depth keyframes\n";return;}
@@ -433,7 +470,8 @@ static void writeHybrid(const std::string& dir,const Capture& mesh,DepthCapture&
 
 static void run(JNIEnv* env,jobject activity,const std::string& dir,int duration,bool combined,std::ofstream& log){
  XrResources x;
- DepthCapture depth;
+ DepthCapture depth;depth.configure(duration);
+ log<<"Requested capture seconds="<<duration<<" rawVoxelLimit="<<depth.pointLimit<<" keyframePairLimit="<<depth.pairLimit<<" rawKeyframeByteLimit="<<depth.rawLimit<<"\n";log.flush();
  JavaVM* vm=nullptr;if(env->GetJavaVM(&vm)!=JNI_OK)throw std::runtime_error("GetJavaVM failed");
  auto init=proc<PFN_xrInitializeLoaderKHR>(XR_NULL_HANDLE,"xrInitializeLoaderKHR");
  XrLoaderInitInfoAndroidKHR li{XR_TYPE_LOADER_INIT_INFO_ANDROID_KHR};li.applicationVM=vm;li.applicationContext=activity;
@@ -603,7 +641,7 @@ static void run(JNIEnv* env,jobject activity,const std::string& dir,int duration
  if(combined){
   depth.finish(log);bool hybridDone=false;
   try{writeHybrid(dir,best,depth,log);hybridDone=true;}catch(const std::exception& e){log<<"Hybrid fusion unavailable; original exports retained: "<<e.what()<<"\n";}
-  if(hybridDone)try{writeTsdf(dir,depth,log);}catch(const std::exception& e){log<<"TSDF unavailable; original and hybrid exports retained: "<<e.what()<<"\n";}
+  if(hybridDone)try{writeTsdf(dir,best,depth,log);}catch(const std::exception& e){log<<"TSDF unavailable; original and hybrid exports retained: "<<e.what()<<"\n";}
  }
  log<<"Coordinate frame: same LOCAL XrSpace for mesh and native depth; no registration correction. Depth pose is runtime-provided, exposure and predicted display timestamps saved separately. Axial top-down projection validated against V4.6 mesh; absolute accuracy unverified.\n";
 }
@@ -613,7 +651,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_anthkeller_xrcameraprobe_MeshActiv
  const char* c=env->GetStringUTFChars(path,nullptr);if(!c)return nullptr;std::string dir(c);env->ReleaseStringUTFChars(path,c);
  std::ofstream log(dir+"/report.txt",std::ios::trunc);
  std::string result;
- try{log<<"Galaxy XR V4.8 native mesh + depth hybrid + volumetric reconstruction\n";run(env,activity,dir,duration,combined==JNI_TRUE,log);result="Native capture finished; see report";}
+ try{log<<"Galaxy XR V4.9 extended capture + combined surfaces\n";run(env,activity,dir,std::clamp(int(duration),30,90),combined==JNI_TRUE,log);result="Native capture finished; see report";}
  catch(const std::exception& e){result=std::string("Native mesh probe: ")+e.what();log<<result<<'\n';}
  log.flush();return env->NewStringUTF(result.c_str());
 }
