@@ -52,8 +52,9 @@ class SpatialActivity : ComponentActivity() {
   status=TextView(this);layout.addView(status)
   val resolution=Spinner(this);resolution.adapter=ArrayAdapter(this,android.R.layout.simple_spinner_dropdown_item,listOf("20 mm voxel","10 mm voxel","5 mm voxel"));layout.addView(resolution)
   val confidence=Spinner(this);confidence.adapter=ArrayAdapter(this,android.R.layout.simple_spinner_dropdown_item,listOf("Confidence 128","Confidence 64","Confidence 192"));layout.addView(confidence)
-  val quality=Spinner(this);quality.adapter=ArrayAdapter(this,android.R.layout.simple_spinner_dropdown_item,listOf("Standard: 25%, 2M","High detail: 50%, 5M","Maximum: 100%, 10M"));layout.addView(quality)
-  button("Start 3D scan (smooth stereo)") { if(job?.isCompleted!=false && !exporting){voxel=listOf(0.02f,0.01f,0.005f)[resolution.selectedItemPosition];threshold=listOf(128,64,192)[confidence.selectedItemPosition];sampling=listOf(25,50,100)[quality.selectedItemPosition];capacity=listOf(2000000,5000000,10000000)[quality.selectedItemPosition];probe(true,false,true)} }
+  val quality=Spinner(this);quality.adapter=ArrayAdapter(this,android.R.layout.simple_spinner_dropdown_item,listOf("Standard: 25%, 2M","High detail: 50%, 5M","Maximum: 100%, 10M","Experimental: 100%, 20M"));layout.addView(quality)
+  val nativeToggle=Switch(this).apply{text="Native C++ fusion (experimental)";isChecked=true};layout.addView(nativeToggle)
+  button("Start 3D scan (smooth stereo)") { if(job?.isCompleted!=false && !exporting){voxel=listOf(0.02f,0.01f,0.005f)[resolution.selectedItemPosition];threshold=listOf(128,64,192)[confidence.selectedItemPosition];sampling=listOf(25,50,100,100)[quality.selectedItemPosition];capacity=listOf(2000000,5000000,10000000,20000000)[quality.selectedItemPosition];probe(true,false,true,nativeToggle.isChecked)} }
   button("Export point cloud PLY") { if(job?.isCompleted==false||exporting)log("Stop and wait before exporting") else if((cloud?.size?:0)==0)log("No points captured") else plyPicker.launch("GalaxyXR-"+System.currentTimeMillis()+".ply") }
   button("Show scan summary") { log(if(scanSummary.isBlank()) "No scan summary" else scanSummary) }
   button("Copy scan summary") { val summary=scanSummary.ifBlank{File(filesDir,"scan_summary.txt").takeIf{it.exists()}?.readText()?:"No scan summary"};val clipboard=getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager;clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Scan summary",summary));Toast.makeText(this,"Summary copied",Toast.LENGTH_SHORT).show() }
@@ -69,10 +70,10 @@ class SpatialActivity : ComponentActivity() {
   output=TextView(this); layout.addView(output)
   log("Jetpack XR spatial diagnostic; depth and viewpoint samples are not guaranteed synchronized")
  }
- private fun probe(smooth:Boolean, record:Boolean=false,scan:Boolean=false) {
+ private fun probe(smooth:Boolean, record:Boolean=false,scan:Boolean=false,useNative:Boolean=true) {
   if(job?.isCompleted==false || exporting)return
   if(permissions.any { checkSelfPermission(it)!=PackageManager.PERMISSION_GRANTED }) { requestPermissions(permissions,71); log("Grant permissions then retry"); return }
-  if(scan){cloud=CloudScan(voxel,threshold,sampling,capacity);peakHeap=0;scanStarted=SystemClock.elapsedRealtime();scanSummary=""}
+  if(scan){cloud?.close();cloud=CloudScan(voxel,threshold,sampling,capacity,useNative);peakHeap=0;scanStarted=SystemClock.elapsedRealtime();scanSummary=""}
   scanActive=scan
   job=lifecycleScope.launch {
    try {
@@ -134,7 +135,7 @@ class SpatialActivity : ComponentActivity() {
       }
      }
      frame++
-     if(scan){val seconds=(SystemClock.elapsedRealtime()-started)/1000.0;val rt=Runtime.getRuntime();val heap=rt.totalMemory()-rt.freeMemory();peakHeap=maxOf(peakHeap,heap);scanSummary="Duration seconds: $seconds\nFrames: $frame\nFPS: "+frame/maxOf(seconds,0.001)+"\nVoxel meters: $voxel\nConfidence: $threshold\nSampling percent: $sampling\nCapacity: $capacity\nPoints: "+cloud?.size+"\nObservations: "+cloud?.observations+"\nCapacity or heap drops: "+cloud?.capped+"\nCapacity drops: "+cloud?.capacityDrops+"\nMemory drops: "+cloud?.memoryDrops+"\nSpatial chunks: "+cloud?.chunkCount+"\nRepeated eye samples skipped: $duplicates\nPeak sampled heap bytes: $peakHeap\nMax heap bytes: "+rt.maxMemory()+"\nMax stereo snapshot read ms: "+maxStereoReadNs/1000000.0+"\nPose synchronization unverified"
+     if(scan){val seconds=(SystemClock.elapsedRealtime()-started)/1000.0;val rt=Runtime.getRuntime();val heap=rt.totalMemory()-rt.freeMemory();peakHeap=maxOf(peakHeap,heap);scanSummary="Duration seconds: $seconds\nFrames: $frame\nFPS: "+frame/maxOf(seconds,0.001)+"\nVoxel meters: $voxel\nConfidence: $threshold\nSampling percent: $sampling\nCapacity: $capacity\nPoints: "+cloud?.size+"\nObservations: "+cloud?.observations+"\nCapacity or heap drops: "+cloud?.capped+"\nCapacity drops: "+cloud?.capacityDrops+"\nMemory drops: "+cloud?.memoryDrops+"\nSpatial chunks: "+cloud?.chunkCount+"\nRepeated eye samples skipped: $duplicates\nPeak sampled heap bytes: $peakHeap\nMax heap bytes: "+rt.maxMemory()+"\nMax stereo snapshot read ms: "+maxStereoReadNs/1000000.0+"\nEngine: "+cloud?.engine+"\nNative voxel bytes: "+cloud?.nativeBytes+"\nPeak native voxel allocation bytes: "+cloud?.nativePeak+"\nPose synchronization unverified"
       status.text="Frames: $frame | %.1f s | %.1f FPS".format(seconds,frame/maxOf(seconds,0.001))+"\nPoints: "+cloud?.size+" | Observations: "+cloud?.observations+" | Capacity drops: "+cloud?.capped+"\nHeap: "+heap/1048576+" / "+rt.maxMemory()/1048576+" MiB | Memory guard: "+cloud?.memoryLimited}
     }
     log("Spatial test complete")
@@ -162,5 +163,6 @@ class SpatialActivity : ComponentActivity() {
    } catch(e:Throwable){log("Export failed: "+e.message)} finally {exporting=false}
   }
  }
+ override fun onDestroy(){val model=cloud;val active=job;if(active?.isCompleted==false){active.cancel();active.invokeOnCompletion{model?.close()}}else if(!exporting)model?.close();super.onDestroy()}
  override fun onPause(){if(!scanActive)job?.cancel();super.onPause()}
 }
