@@ -28,6 +28,11 @@ class SpatialActivity : ComponentActivity() {
  private var scanActive=false
  private var voxel=0.02f
  private var threshold=128
+ private var sampling=25
+ private var capacity=2000000
+ private var scanSummary=""
+ private var peakHeap=0L
+ private var scanStarted=0L
  private lateinit var status:TextView
  private val plyPicker=registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
   val model=cloud
@@ -47,8 +52,10 @@ class SpatialActivity : ComponentActivity() {
   status=TextView(this);layout.addView(status)
   val resolution=Spinner(this);resolution.adapter=ArrayAdapter(this,android.R.layout.simple_spinner_dropdown_item,listOf("20 mm voxel","10 mm voxel","5 mm voxel"));layout.addView(resolution)
   val confidence=Spinner(this);confidence.adapter=ArrayAdapter(this,android.R.layout.simple_spinner_dropdown_item,listOf("Confidence 128","Confidence 64","Confidence 192"));layout.addView(confidence)
-  button("Start 3D scan (smooth stereo)") { if(job?.isCompleted!=false && !exporting){voxel=listOf(0.02f,0.01f,0.005f)[resolution.selectedItemPosition];threshold=listOf(128,64,192)[confidence.selectedItemPosition];probe(true,false,true)} }
+  val quality=Spinner(this);quality.adapter=ArrayAdapter(this,android.R.layout.simple_spinner_dropdown_item,listOf("Standard: 25%, 2M","High detail: 50%, 5M","Maximum: 100%, 10M"));layout.addView(quality)
+  button("Start 3D scan (smooth stereo)") { if(job?.isCompleted!=false && !exporting){voxel=listOf(0.02f,0.01f,0.005f)[resolution.selectedItemPosition];threshold=listOf(128,64,192)[confidence.selectedItemPosition];sampling=listOf(25,50,100)[quality.selectedItemPosition];capacity=listOf(2000000,5000000,10000000)[quality.selectedItemPosition];probe(true,false,true)} }
   button("Export point cloud PLY") { if(job?.isCompleted==false||exporting)log("Stop and wait before exporting") else if((cloud?.size?:0)==0)log("No points captured") else plyPicker.launch("GalaxyXR-"+System.currentTimeMillis()+".ply") }
+  button("Show scan summary") { log(if(scanSummary.isBlank()) "No scan summary" else scanSummary) }
   button("Request spatial permissions") { requestPermissions(permissions, 71) }
   button("Test raw stereo depth") { probe(false) }
   button("Test smooth stereo depth") { probe(true) }
@@ -63,7 +70,7 @@ class SpatialActivity : ComponentActivity() {
  private fun probe(smooth:Boolean, record:Boolean=false,scan:Boolean=false) {
   if(job?.isCompleted==false || exporting)return
   if(permissions.any { checkSelfPermission(it)!=PackageManager.PERMISSION_GRANTED }) { requestPermissions(permissions,71); log("Grant permissions then retry"); return }
-  if(scan)cloud=CloudScan(voxel,threshold)
+  if(scan){cloud=CloudScan(voxel,threshold,sampling,capacity);peakHeap=0;scanStarted=SystemClock.elapsedRealtime();scanSummary=""}
   scanActive=scan
   job=lifecycleScope.launch {
    try {
@@ -109,10 +116,11 @@ class SpatialActivity : ComponentActivity() {
       if(!record || frame%10==0) log("t="+sampleTime+" eye="+eye+" size="+d.width+"x"+d.height+" valid="+valid+" confident="+confident+" min="+min+" max="+max+" pose="+v.pose+" fov="+v.fieldOfView)
      }
      frame++
-     if(scan){val seconds=(SystemClock.elapsedRealtime()-started)/1000.0;status.text="Frames: $frame | %.1f s | %.1f FPS".format(seconds,frame/maxOf(seconds,0.001))+"\nPoints: "+cloud?.size+" | Observations: "+cloud?.observations+" | Capacity drops: "+cloud?.capped}
+     if(scan){val seconds=(SystemClock.elapsedRealtime()-started)/1000.0;val rt=Runtime.getRuntime();val heap=rt.totalMemory()-rt.freeMemory();peakHeap=maxOf(peakHeap,heap);scanSummary="Duration seconds: $seconds\nFrames: $frame\nFPS: "+frame/maxOf(seconds,0.001)+"\nVoxel meters: $voxel\nConfidence: $threshold\nSampling percent: $sampling\nCapacity: $capacity\nPoints: "+cloud?.size+"\nObservations: "+cloud?.observations+"\nCapacity or heap drops: "+cloud?.capped+"\nPeak sampled heap bytes: $peakHeap\nMax heap bytes: "+rt.maxMemory()+"\nPose synchronization unverified"
+      status.text="Frames: $frame | %.1f s | %.1f FPS".format(seconds,frame/maxOf(seconds,0.001))+"\nPoints: "+cloud?.size+" | Observations: "+cloud?.observations+" | Capacity drops: "+cloud?.capped+"\nHeap: "+heap/1048576+" / "+rt.maxMemory()/1048576+" MiB | Memory guard: "+cloud?.memoryLimited}
     }
     log("Spatial test complete")
-   } catch(e:CancellationException){log("Spatial recording stopped");throw e} catch(e:Throwable){log("Spatial error: "+e.stackTraceToString())} finally {scanActive=false}
+   } catch(e:CancellationException){log("Spatial recording stopped");throw e} catch(e:Throwable){log("Spatial error: "+e.stackTraceToString())} finally {if(scan){withContext(NonCancellable+Dispatchers.IO){File(filesDir,"scan_summary.txt").writeText(scanSummary)};log(scanSummary)};scanActive=false}
   }
  }
  private fun exportCapture(uri:Uri) {
