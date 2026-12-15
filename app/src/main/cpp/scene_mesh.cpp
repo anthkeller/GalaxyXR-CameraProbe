@@ -6,6 +6,7 @@
 #include <openxr/openxr_platform.h>
 #include "android_depth_compat.h"
 #include "hybrid_fusion.h"
+#include "tsdf_fusion.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -329,6 +330,28 @@ struct DepthCapture {
 // Mesh and depth stay in the original shared LOCAL coordinate system.
 static hybrid::V hv(XrVector3f p){return {p.x,p.y,p.z};}
 static hybrid::V cellPoint(const DepthCell& c){return {float(c.sx/c.weight),float(c.sy/c.weight),float(c.sz/c.weight)};}
+static void writeTsdf(const std::string& dir,DepthCapture& depth,std::ofstream& log){
+ auto begin=Clock::now();
+ if(cancelled||depth.validation.size()<2){log<<"TSDF skipped: cancelled or fewer than two keyframes\n";return;}
+ tsdf::Seeds seeds;seeds.reserve(200000);
+ for(const auto& e:depth.voxels)if(e.second.accepted){
+  if(!tsdf::addSeed(seeds,cellPoint(e.second)))throw std::runtime_error("TSDF seed budget exceeded");
+ }
+ // Original and hybrid exports are safely written. Release big raw hash map
+ // before building the sparse distance field, to lower peak memory.
+ depth.voxels.clear();depth.voxels.rehash(0);
+ log<<"TSDF start: seeds="<<seeds.size()<<" keyframePairs="<<depth.validation.size()<<" gridM="<<tsdf::spacing
+    <<" truncationM="<<tsdf::truncation<<" maxNodes="<<tsdf::maxNodes<<"\n";log.flush();
+ auto surface=tsdf::reconstruct(seeds,depth.validation,[]{return cancelled.load();});
+ if(cancelled)throw tsdf::Cancelled();
+ if(surface.faces.empty()){log<<"TSDF no supported triangles: candidateNodes="<<surface.candidateNodes<<" validNodes="<<surface.validNodes<<"\n";return;}
+ tsdf::writePly(dir+"/tsdf_mesh.ply",surface,true);
+ tsdf::writePly(dir+"/tsdf_cloud.ply",surface,false);
+ log<<"TSDF result: candidateNodes="<<surface.candidateNodes<<" validNodes="<<surface.validNodes
+    <<" surfaceVertices="<<surface.vertices.size()<<" triangles="<<surface.faces.size()
+    <<" reconstructionMs="<<std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-begin).count()
+    <<"; depth-derived zero crossings; no native triangle snapping; no pose correction; not watertight\n";log.flush();
+}
 static void writeHybrid(const std::string& dir,const Capture& mesh,DepthCapture& depth,std::ofstream& log){
  if(depth.validation.empty()||depth.voxels.empty()){log<<"Hybrid fusion skipped: no usable depth keyframes\n";return;}
  auto begin=Clock::now();
@@ -577,7 +600,11 @@ static void run(JNIEnv* env,jobject activity,const std::string& dir,int duration
  }
  log<<"Cancelled="<<cancelled<<"\n";
  if(best.vertices)writeMesh(dir,best,log);else log<<"No nonempty tracking snapshot received\n";
- if(combined){depth.finish(log);try{writeHybrid(dir,best,depth,log);}catch(const std::exception& e){log<<"Hybrid fusion unavailable; original exports retained: "<<e.what()<<"\n";}}
+ if(combined){
+  depth.finish(log);bool hybridDone=false;
+  try{writeHybrid(dir,best,depth,log);hybridDone=true;}catch(const std::exception& e){log<<"Hybrid fusion unavailable; original exports retained: "<<e.what()<<"\n";}
+  if(hybridDone)try{writeTsdf(dir,depth,log);}catch(const std::exception& e){log<<"TSDF unavailable; original and hybrid exports retained: "<<e.what()<<"\n";}
+ }
  log<<"Coordinate frame: same LOCAL XrSpace for mesh and native depth; no registration correction. Depth pose is runtime-provided, exposure and predicted display timestamps saved separately. Axial top-down projection validated against V4.6 mesh; absolute accuracy unverified.\n";
 }
 extern "C" JNIEXPORT void JNICALL Java_com_anthkeller_xrcameraprobe_MeshActivity_cancelNative(JNIEnv*,jobject){cancelled=true;}
@@ -586,7 +613,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_anthkeller_xrcameraprobe_MeshActiv
  const char* c=env->GetStringUTFChars(path,nullptr);if(!c)return nullptr;std::string dir(c);env->ReleaseStringUTFChars(path,c);
  std::ofstream log(dir+"/report.txt",std::ios::trunc);
  std::string result;
- try{log<<"Galaxy XR V4.7 native mesh + depth hybrid reconstruction\n";run(env,activity,dir,duration,combined==JNI_TRUE,log);result="Native capture finished; see report";}
+ try{log<<"Galaxy XR V4.8 native mesh + depth hybrid + volumetric reconstruction\n";run(env,activity,dir,duration,combined==JNI_TRUE,log);result="Native capture finished; see report";}
  catch(const std::exception& e){result=std::string("Native mesh probe: ")+e.what();log<<result<<'\n';}
  log.flush();return env->NewStringUTF(result.c_str());
 }

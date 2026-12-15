@@ -1,5 +1,23 @@
 # GalaxyXR-CameraProbe
 
+## V4.8: bounded depth-derived volumetric reconstruction (experimental)
+
+Choose **V4.8 Volumetric + hybrid capture (30 sec)**, remain seated and slowly scan the room, then wait for processing and export **Export native mesh ZIP**. The original V4.7 outputs are preserved.
+
+- Keeps native 1 cm measured voxel cloud, native runtime triangle mesh, V4.7 blue/green/gold hybrid cloud and up to 30 stereo depth keyframes.
+- Seeds a sparse 2 cm lattice from accepted measured (blue/green) depth cells, excluding gold mesh-derived fill. Integrates axial truncated signed distances in a 6 cm band; confidence-weighted, edge-aware bilinear depth sampling, at most one vote per stereo exposure, at least two distinct supporting exposures. Repeated free-space contradictions and high signed-distance variance suppress unreliable lattice nodes. Occluded points do not count as contradictions.
+- Extracts a shared-edge triangle surface using consistent tetrahedra only where lattice values are observed. **tsdf_mesh.ply** holds the resulting triangles and **tsdf_cloud.ply** holds the same zero-crossing vertices, colored cyan (derived geometry, not measured RGB or independent samples).
+- The experimental surface is not filled across unknown regions; use the independently exported native scene mesh and V4.7 hybrid cloud for broader coverage. No automatic pose correction, structural snapping, watertightness or calibrated absolute accuracy is claimed.
+- Explicit bounds: 500k seed bins, 2M lattice nodes, 1.2M vertices, 2.2M triangles. Preserves previous outputs if the TSDF budget is exceeded or processing fails. Releases the original large voxel map before creating the lattice.
+
+Offline replay on one V4.7 device recording: 29 saved stereo pairs, 242,961 seed bins, 734,045 candidate lattice nodes, 195,611 valid nodes, 138,112 extracted vertices and 249,167 triangles. The median distance to the native mesh was 3.47 cm for sampled TSDF vertices vs 3.89 cm for sampled V4.7 measured depth points; this is approximate agreement with a reference, not an accuracy or coverage comparison. The new mesh has holes and disconnected pieces, with reduced coverage in areas without repeated consistent depth measurements. Device performance remains untested.
+
+Host-side tests:
+```sh
+g++ -std=c++17 -O2 -Wall -Wextra -Werror -Iapp/src/main/cpp tools/test_tsdf.cpp -o /tmp/test_tsdf
+/tmp/test_tsdf
+```
+
 ## V4.7: precision hybrid reconstruction
 
 Based on verified V4.6 Galaxy XR native scene-mesh and 320×320 stereo depth capture. Choose **V4.7 Precision hybrid capture (30 sec)**, stay seated and look slowly around the space. Allow additional processing after the scan, then export the native mesh ZIP.
@@ -11,7 +29,7 @@ Based on verified V4.6 Galaxy XR native scene-mesh and 320×320 stereo depth cap
 - Samples native triangles at approximately 2 cm for uncovered areas, excluding conflicting free-space evidence and locations close to accepted depth occupancy. This is a separate source, not additional measured depth. No point is snapped onto the mesh.
 - Exports **hybrid_cloud.ply** with blue (mesh-supported depth), green (repeat-supported depth beyond mesh), gold (mesh-derived gap samples), alongside scene_mesh.ply, native_depth.ply, depth metadata, retained depth images and report. Colors indicate provenance, not real RGB. Original native mesh and native depth remain available even if hybrid processing fails.
 
-Offline prototype on one V4.6 scan (five alternating retained stereo pairs reconstructed at 1 cm, five held out): 84,036 unfiltered candidate voxels, 44,501 retained; median distance to runtime mesh 4.94 → 2.41 cm, held-out support 35.2 → 48.9%, held-out free-space contradiction 10.2 → 6.2%. This is consistency evidence, not a calibrated accuracy measurement, and filtering can remove legitimate details. The test uses an approximate nearest-triangle search; the native implementation uses a bounded exact triangle search. The app is not yet device-tested. The hybrid cloud is not a watertight print-ready mesh or TSDF reconstruction.
+Offline prototype on one V4.6 scan (five alternating retained stereo pairs reconstructed at 1 cm, five held out): 84,036 unfiltered candidate voxels, 44,501 retained; median distance to runtime mesh 4.94 → 2.41 cm, held-out support 35.2 → 48.9%, held-out free-space contradiction 10.2 → 6.2%. This is consistency evidence, not a calibrated accuracy measurement, and filtering can remove legitimate details. The test uses an approximate nearest-triangle search; the native implementation uses a bounded exact triangle search. V4.7 subsequently completed successfully on Galaxy XR. The hybrid cloud is not a watertight print-ready mesh or TSDF reconstruction.
 
 Future direction: structured architectural planes and semantic object geometry as a separate output, informed by public SceneScript research; edge-aware RGB/depth fusion when camera calibration is verified. The measured point cloud remains the primary output.
 

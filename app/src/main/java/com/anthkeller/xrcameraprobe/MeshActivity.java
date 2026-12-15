@@ -20,7 +20,7 @@ public final class MeshActivity extends Activity {
         super.onCreate(saved);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         TextView text=new TextView(this);
-        text.setText("Native scene capture: stay seated and look around slowly. Capture ends automatically; hybrid processing may take additional time. Wait until this activity closes before exporting.");
+        text.setText("Native scene capture: stay seated and look around slowly. Capture ends automatically; hybrid and volumetric reconstruction may take additional time. Wait until this activity closes before exporting.");
         setContentView(text);
         if(checkSelfPermission("android.permission.SCENE_UNDERSTANDING_FINE")!=PackageManager.PERMISSION_GRANTED){
             Toast.makeText(this,"Scene understanding permission required",Toast.LENGTH_LONG).show();

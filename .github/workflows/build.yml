@@ -17,8 +17,13 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
+      - name: Validate volumetric geometry
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -Iapp/src/main/cpp tools/test_tsdf.cpp -o /tmp/test_tsdf
+          /tmp/test_tsdf
       - run: gradle assembleDebug --stacktrace
       - uses: actions/upload-artifact@v4
         with:
           name: GalaxyXR-CameraProbe
           path: app/build/outputs/apk/debug/*.apk
+
