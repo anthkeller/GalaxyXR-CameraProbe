@@ -90,23 +90,23 @@ class SpatialActivity : ComponentActivity() {
     val dir=if(record) File(filesDir,"spatial-"+System.currentTimeMillis()).apply { mkdirs(); captureDir=this; File(this,"format.txt").writeText("Depth: float32 little endian, confidence: uint8; buffer order as supplied by XR SDK. Pose/FOV sampled separately, not synchronized. Mode="+if(smooth) "smooth" else "raw") } else null
     var frame=0
     var duplicates=0L
+    var maxStereoReadNs=0L
+    data class EyeSample(val eye:String,val depth:java.nio.FloatBuffer,val confidence:ByteBuffer?,val width:Int,val height:Int,val pose:String,val fov:String)
     val previous=HashMap<String,Pair<Int,String>>()
     val started=SystemClock.elapsedRealtime()
     while(isActive && (record || scan || frame<20)) {
      delay(if(record||scan) 100L else 500L)
      val frameTime=SystemClock.elapsedRealtimeNanos()
+     val pending=ArrayList<EyeSample>(2)
      for((eye,depth,view) in listOf(Triple("left",left,lv),Triple("right",right,rv))) {
       val d=depth.state.value; val v=view.state.value
       val b=(if(smooth)d.smoothDepthMap else d.rawDepthMap)?.duplicate()
       val c=(if(smooth)d.smoothConfidenceMap else d.rawConfidenceMap)?.duplicate()
       if(scan && b!=null){
-       val copy=java.nio.FloatBuffer.wrap(FloatArray(b.limit()){b.get(it)})
-       val conf=c?.let{src->ByteBuffer.wrap(ByteArray(src.limit()){src.get(it)})}
-       val pose=v.pose.toString();val fov=v.fieldOfView.toString();val w=d.width;val h=d.height
-       val signature=Pair(31*copy.hashCode()+(conf?.hashCode()?:0),pose+"|"+fov)
-       if(previous[eye]==signature){duplicates++;continue}
-       previous[eye]=signature
-       withContext(Dispatchers.Default){cloud?.add(copy,conf,w,h,pose,fov)}
+       b.position(0);val data=FloatArray(b.remaining());b.get(data)
+       val copy=java.nio.FloatBuffer.wrap(data)
+       val conf=c?.let{src->src.position(0);val bytes=ByteArray(src.remaining());src.get(bytes);ByteBuffer.wrap(bytes)}
+       pending.add(EyeSample(eye,copy,conf,d.width,d.height,v.pose.toString(),v.fieldOfView.toString()))
        continue
       }
       var valid=0; var confident=0; var min=Float.POSITIVE_INFINITY; var max=0f
@@ -122,8 +122,19 @@ class SpatialActivity : ComponentActivity() {
       }
       if(!record || frame%10==0) log("t="+sampleTime+" eye="+eye+" size="+d.width+"x"+d.height+" valid="+valid+" confident="+confident+" min="+min+" max="+max+" pose="+v.pose+" fov="+v.fieldOfView)
      }
+     if(scan){
+      maxStereoReadNs=maxOf(maxStereoReadNs,SystemClock.elapsedRealtimeNanos()-frameTime)
+      withContext(Dispatchers.Default){
+       for(sample in pending){
+        val signature=Pair(31*sample.depth.hashCode()+(sample.confidence?.hashCode()?:0),sample.pose+"|"+sample.fov)
+        if(previous[sample.eye]==signature){duplicates++;continue}
+        previous[sample.eye]=signature
+        cloud?.add(sample.depth,sample.confidence,sample.width,sample.height,sample.pose,sample.fov)
+       }
+      }
+     }
      frame++
-     if(scan){val seconds=(SystemClock.elapsedRealtime()-started)/1000.0;val rt=Runtime.getRuntime();val heap=rt.totalMemory()-rt.freeMemory();peakHeap=maxOf(peakHeap,heap);scanSummary="Duration seconds: $seconds\nFrames: $frame\nFPS: "+frame/maxOf(seconds,0.001)+"\nVoxel meters: $voxel\nConfidence: $threshold\nSampling percent: $sampling\nCapacity: $capacity\nPoints: "+cloud?.size+"\nObservations: "+cloud?.observations+"\nCapacity or heap drops: "+cloud?.capped+"\nCapacity drops: "+cloud?.capacityDrops+"\nMemory drops: "+cloud?.memoryDrops+"\nSpatial chunks: "+cloud?.chunkCount+"\nRepeated eye samples skipped: $duplicates\nPeak sampled heap bytes: $peakHeap\nMax heap bytes: "+rt.maxMemory()+"\nPose synchronization unverified"
+     if(scan){val seconds=(SystemClock.elapsedRealtime()-started)/1000.0;val rt=Runtime.getRuntime();val heap=rt.totalMemory()-rt.freeMemory();peakHeap=maxOf(peakHeap,heap);scanSummary="Duration seconds: $seconds\nFrames: $frame\nFPS: "+frame/maxOf(seconds,0.001)+"\nVoxel meters: $voxel\nConfidence: $threshold\nSampling percent: $sampling\nCapacity: $capacity\nPoints: "+cloud?.size+"\nObservations: "+cloud?.observations+"\nCapacity or heap drops: "+cloud?.capped+"\nCapacity drops: "+cloud?.capacityDrops+"\nMemory drops: "+cloud?.memoryDrops+"\nSpatial chunks: "+cloud?.chunkCount+"\nRepeated eye samples skipped: $duplicates\nPeak sampled heap bytes: $peakHeap\nMax heap bytes: "+rt.maxMemory()+"\nMax stereo snapshot read ms: "+maxStereoReadNs/1000000.0+"\nPose synchronization unverified"
       status.text="Frames: $frame | %.1f s | %.1f FPS".format(seconds,frame/maxOf(seconds,0.001))+"\nPoints: "+cloud?.size+" | Observations: "+cloud?.observations+" | Capacity drops: "+cloud?.capped+"\nHeap: "+heap/1048576+" / "+rt.maxMemory()/1048576+" MiB | Memory guard: "+cloud?.memoryLimited}
     }
     log("Spatial test complete")
