@@ -6,6 +6,19 @@ Native Android XR camera and depth-sensor research toolkit for the Samsung Galax
 
 GalaxyXR-CameraProbe investigates which environmental cameras and depth streams are accessible to third-party applications through Android Camera2. It provides a reproducible way to enumerate sensors, inspect camera metadata, capture frames and export measurements for analysis. The project is intended to establish the acquisition and calibration pipeline needed for a native Galaxy XR 3D scanner, without relying on converted Meta Quest applications.
 
+## V4.5 native scene meshing (experimental)
+
+The existing camera and dense point-cloud pipeline is preserved. V4.5 adds a separate, unmanaged Full Space OpenXR activity running in its own Android process. It enumerates the runtime extensions, checks the scene-meshing system property, creates a tracker if supported, and requests snapshots inside a 12 x 8 x 12 metre box in OpenXR LOCAL space. The native scene mesh is not assumed to be the same coordinate frame as a separate Jetpack capture.
+
+1. On the main camera-probe screen, press **V4.5 Native OpenXR scene mesh (30 sec)**.
+2. Grant scene-understanding permission if requested and press the button again. Accept the capture notice.
+3. Stay seated and slowly look around. Do not walk; exit if passthrough is not visible. The experiment ends automatically.
+4. Press **Show native mesh report**. Press **Export native mesh ZIP** to save the report and any valid mesh. A report-only ZIP is useful if the extension is unsupported or tracking fails.
+
+The latest nonempty tracking snapshot is exported as a binary little-endian triangle PLY in LOCAL reference space (metres), with transformed normals and vertex semantic labels when supported. The PLY contains meaningful triangular faces, unlike the prior point-only exports. Color-coded semantics are gray other, green floor, yellow ceiling, blue wall and orange table. Submesh UUIDs, tracking time, poses and counts are in `submeshes.csv`. Native data is bounded to 2 million vertices and 6 million indices per snapshot. No remote upload or automatic sharing is performed.
+
+Device-specific support, graphics/session lifecycle, tracking density, bounds and the mesh coordinate convention remain to be validated. The native mesh is an approximate structural reference. It can constrain future dense cloud registration and refinement, but independently acquired coordinate systems must be aligned before fusion.
+
 ## V4.4 stereo projection calibration
 
 The V4.4 branch extends the working V4.3 capture engine with typed XR viewpoint pose/FOV values, a per-pair stationary motion gate, and an archive containing the original per-eye and fused PLYs plus a blue-left/orange-right overlay. It also saves up to eight accepted stereo depth/confidence snapshot pairs (32 MiB raw payload cap) and typed pose/FOV CSV data, so projection hypotheses can be compared offline.
