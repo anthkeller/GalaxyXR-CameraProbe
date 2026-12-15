@@ -24,6 +24,18 @@ class SpatialActivity : ComponentActivity() {
  private var captureDir: File? = null
  private var exporting = false
  private var recording = false
+ private var cloud:CloudScan?=null
+ private var scanActive=false
+ private var voxel=0.02f
+ private var threshold=128
+ private lateinit var status:TextView
+ private val plyPicker=registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+  val model=cloud
+  if(uri!=null && model!=null && job?.isCompleted!=false && !exporting){
+   exporting=true
+   lifecycleScope.launch { try { withContext(Dispatchers.IO){ val out=contentResolver.openOutputStream(uri,"w")?:error("Cannot open PLY");out.buffered().use{model.write(it)} };log("PLY exported: "+model.size+" points") } catch(e:Throwable){log("PLY export failed: "+e.message)} finally{exporting=false} }
+  }
+ }
  private val picker = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.CreateDocument("application/zip")) { uri -> if(uri!=null) exportCapture(uri) }
  private val permissions = arrayOf("android.permission.SCENE_UNDERSTANDING_FINE","android.permission.HEAD_TRACKING")
  private fun log(s:String) { output.append(s+"\n"); File(filesDir,"spatial_report.txt").appendText(s+"\n") }
@@ -32,6 +44,11 @@ class SpatialActivity : ComponentActivity() {
   val layout=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }
   val scroll=ScrollView(this); scroll.addView(layout); setContentView(scroll)
   fun button(label:String, action:()->Unit) { layout.addView(Button(this).apply { text=label; setOnClickListener { action() } }) }
+  status=TextView(this);layout.addView(status)
+  val resolution=Spinner(this);resolution.adapter=ArrayAdapter(this,android.R.layout.simple_spinner_dropdown_item,listOf("20 mm voxel","10 mm voxel","5 mm voxel"));layout.addView(resolution)
+  val confidence=Spinner(this);confidence.adapter=ArrayAdapter(this,android.R.layout.simple_spinner_dropdown_item,listOf("Confidence 128","Confidence 64","Confidence 192"));layout.addView(confidence)
+  button("Start 3D scan (smooth stereo)") { if(job?.isCompleted!=false && !exporting){voxel=listOf(0.02f,0.01f,0.005f)[resolution.selectedItemPosition];threshold=listOf(128,64,192)[confidence.selectedItemPosition];probe(true,false,true)} }
+  button("Export point cloud PLY") { if(job?.isCompleted==false||exporting)log("Stop and wait before exporting") else if((cloud?.size?:0)==0)log("No points captured") else plyPicker.launch("GalaxyXR-"+System.currentTimeMillis()+".ply") }
   button("Request spatial permissions") { requestPermissions(permissions, 71) }
   button("Test raw stereo depth") { probe(false) }
   button("Test smooth stereo depth") { probe(true) }
@@ -43,9 +60,11 @@ class SpatialActivity : ComponentActivity() {
   output=TextView(this); layout.addView(output)
   log("Jetpack XR spatial diagnostic; depth and viewpoint samples are not guaranteed synchronized")
  }
- private fun probe(smooth:Boolean, record:Boolean=false) {
-  if(job?.isActive==true || exporting)return
+ private fun probe(smooth:Boolean, record:Boolean=false,scan:Boolean=false) {
+  if(job?.isCompleted==false || exporting)return
   if(permissions.any { checkSelfPermission(it)!=PackageManager.PERMISSION_GRANTED }) { requestPermissions(permissions,71); log("Grant permissions then retry"); return }
+  if(scan)cloud=CloudScan(voxel,threshold)
+  scanActive=scan
   job=lifecycleScope.launch {
    try {
     val s=session ?: run {
@@ -61,13 +80,21 @@ class SpatialActivity : ComponentActivity() {
     val lv=RenderViewpoint.left(s); val rv=RenderViewpoint.right(s)
     val dir=if(record) File(filesDir,"spatial-"+System.currentTimeMillis()).apply { mkdirs(); captureDir=this; File(this,"format.txt").writeText("Depth: float32 little endian, confidence: uint8; buffer order as supplied by XR SDK. Pose/FOV sampled separately, not synchronized. Mode="+if(smooth) "smooth" else "raw") } else null
     var frame=0
-    while(isActive && (record || frame<20)) {
-     delay(if(record) 100L else 500L)
+    val started=SystemClock.elapsedRealtime()
+    while(isActive && (record || scan || frame<20)) {
+     delay(if(record||scan) 100L else 500L)
      val frameTime=SystemClock.elapsedRealtimeNanos()
      for((eye,depth,view) in listOf(Triple("left",left,lv),Triple("right",right,rv))) {
       val d=depth.state.value; val v=view.state.value
       val b=(if(smooth)d.smoothDepthMap else d.rawDepthMap)?.duplicate()
       val c=(if(smooth)d.smoothConfidenceMap else d.rawConfidenceMap)?.duplicate()
+      if(scan && b!=null){
+       val copy=java.nio.FloatBuffer.wrap(FloatArray(b.limit()){b.get(it)})
+       val conf=c?.let{src->ByteBuffer.wrap(ByteArray(src.limit()){src.get(it)})}
+       val pose=v.pose.toString();val fov=v.fieldOfView.toString();val w=d.width;val h=d.height
+       withContext(Dispatchers.Default){cloud?.add(copy,conf,w,h,pose,fov)}
+       continue
+      }
       var valid=0; var confident=0; var min=Float.POSITIVE_INFINITY; var max=0f
       if(b!=null) for(i in 0 until b.limit()) { val x=b.get(i); if(x.isFinite()&&x>0f){valid++;min=minOf(min,x);max=maxOf(max,x);if(c!=null&&i<c.limit()&&(c.get(i).toInt() and 255)>=128)confident++} }
       val sampleTime=SystemClock.elapsedRealtimeNanos()
@@ -82,9 +109,10 @@ class SpatialActivity : ComponentActivity() {
       if(!record || frame%10==0) log("t="+sampleTime+" eye="+eye+" size="+d.width+"x"+d.height+" valid="+valid+" confident="+confident+" min="+min+" max="+max+" pose="+v.pose+" fov="+v.fieldOfView)
      }
      frame++
+     if(scan){val seconds=(SystemClock.elapsedRealtime()-started)/1000.0;status.text="Frames: $frame | %.1f s | %.1f FPS".format(seconds,frame/maxOf(seconds,0.001))+"\nPoints: "+cloud?.size+" | Observations: "+cloud?.observations+" | Capacity drops: "+cloud?.capped}
     }
     log("Spatial test complete")
-   } catch(e:CancellationException){log("Spatial recording stopped");throw e} catch(e:Throwable){log("Spatial error: "+e.stackTraceToString())}
+   } catch(e:CancellationException){log("Spatial recording stopped");throw e} catch(e:Throwable){log("Spatial error: "+e.stackTraceToString())} finally {scanActive=false}
   }
  }
  private fun exportCapture(uri:Uri) {
@@ -108,5 +136,5 @@ class SpatialActivity : ComponentActivity() {
    } catch(e:Throwable){log("Export failed: "+e.message)} finally {exporting=false}
   }
  }
- override fun onPause(){job?.cancel();super.onPause()}
+ override fun onPause(){if(!scanActive)job?.cancel();super.onPause()}
 }
