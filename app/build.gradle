@@ -1,6 +1,6 @@
 plugins { id 'com.android.application' version '8.7.3'; id 'org.jetbrains.kotlin.android' version '2.2.21' }
 android { buildFeatures { prefab true }; namespace 'com.anthkeller.xrcameraprobe'; compileSdk 36
- defaultConfig { applicationId 'com.anthkeller.xrcameraprobe'; minSdk 34; targetSdk 34; versionCode 1; versionName '4.5' }
+ defaultConfig { applicationId 'com.anthkeller.xrcameraprobe'; minSdk 34; targetSdk 34; versionCode 1; versionName '4.6' }
 }
 dependencies { implementation 'org.khronos.openxr:openxr_loader_for_android:1.1.63'; implementation 'androidx.xr.runtime:runtime:1.0.0'; implementation 'androidx.xr.arcore:arcore:1.0.0'; implementation 'androidx.activity:activity-ktx:1.10.1' }
 android { compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }; kotlinOptions { jvmTarget = '17' } }

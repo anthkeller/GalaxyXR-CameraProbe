@@ -6,6 +6,27 @@ Native Android XR camera and depth-sensor research toolkit for the Samsung Galax
 
 GalaxyXR-CameraProbe investigates which environmental cameras and depth streams are accessible to third-party applications through Android Camera2. It provides a reproducible way to enumerate sensors, inspect camera metadata, capture frames and export measurements for analysis. The project is intended to establish the acquisition and calibration pipeline needed for a native Galaxy XR 3D scanner, without relying on converted Meta Quest applications.
 
+## V4.6 combined native mesh and depth (experimental)
+
+V4.5 device testing confirmed Galaxy XR supports native scene meshing, producing 20,337 vertices and 27,645 faces in 334 submeshes. V4.6 keeps the working mesh-only capture and adds native depth to the same OpenXR LOCAL reference space. The native depth API is used directly rather than pairing a separate Jetpack render viewpoint with a depth buffer.
+
+- Start **V4.6 Combined native mesh + depth (30 sec)** on the main camera-probe screen.
+- Stay seated and look slowly around the room. The capture stops automatically; exit if passthrough is not visible.
+- Press **Show native mesh report**, then **Export native mesh ZIP** and choose a destination.
+- The archive retains `scene_mesh.ply`, `submeshes.csv`, and `report.txt`. When native depth works, it includes `native_depth.ply`, `depth_frames.csv` and up to ten stereo samples of raw and smooth data and confidence, as available (24 MiB raw buffer cap).
+- Depth samples use the highest known supported resolution with a fallback, up to five acquisition attempts per second, confidence threshold 128 when confidence is present, and a 10 mm weighted voxel cloud with a two-million-voxel cap. The projection is provisional: axial depth and top-down pixel rows. The official [depth texture specification](https://developer.android.com/develop/xr/openxr/extensions/XR_ANDROID_depth_texture) describes top-left buffer order but its illustrative Y-axis formula differs, so both row orientations and radial depth are evaluated offline. No corrective fusion is applied yet.
+- Blue/orange points indicate relative left/right-eye contributions. The image exposure timestamp, predicted display time, native depth poses, and FOV are captured explicitly. The pose is the runtime-supplied depth view pose, not assumed to be an independently verified exposure pose. Native scene mesh snapshot timing is recorded separately.
+- Depth failures are logged and should not stop the working mesh pipeline. The original camera and Jetpack XR diagnostics remain available.
+
+Offline projection comparison against the **same-session** native triangle mesh:
+
+```sh
+python tools/analyze_native_mesh_depth.py --self-test
+python tools/analyze_native_mesh_depth.py XRNativeMesh-EXAMPLE.zip
+```
+
+Requires NumPy and SciPy. Scores use the exact point-to-triangle distance for a limited nearest-centroid candidate set, so nearest-surface search is approximate. Compare coverage and median/p90 distances across hypotheses; mesh holes, imperfect geometry and timing can inflate residuals. The build does not automatically align or deform geometry.
+
 ## V4.5 native scene meshing (experimental)
 
 The existing camera and dense point-cloud pipeline is preserved. V4.5 adds a separate, unmanaged Full Space OpenXR activity running in its own Android process. It enumerates the runtime extensions, checks the scene-meshing system property, creates a tracker if supported, and requests snapshots inside a 12 x 8 x 12 metre box in OpenXR LOCAL space. The native scene mesh is not assumed to be the same coordinate frame as a separate Jetpack capture.

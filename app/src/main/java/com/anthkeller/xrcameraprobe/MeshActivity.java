@@ -13,14 +13,14 @@ public final class MeshActivity extends Activity {
     private boolean started;
     private volatile boolean active;
     private volatile boolean loaded;
-    private native String scanNative(String directory,int seconds);
+    private native String scanNative(String directory,int seconds,boolean combined);
     private native void cancelNative();
 
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         TextView text=new TextView(this);
-        text.setText("Native scene meshing: stay seated and look around slowly. Capture ends automatically.");
+        text.setText("Native scene capture: stay seated and look around slowly. Capture ends automatically.");
         setContentView(text);
         if(checkSelfPermission("android.permission.SCENE_UNDERSTANDING_FINE")!=PackageManager.PERMISSION_GRANTED){
             Toast.makeText(this,"Scene understanding permission required",Toast.LENGTH_LONG).show();
@@ -39,7 +39,7 @@ public final class MeshActivity extends Activity {
             try{
                 System.loadLibrary("xrscene_mesh");
                 loaded=true;
-                result=scanNative(dir.getAbsolutePath(),30);
+                result=scanNative(dir.getAbsolutePath(),30,getIntent().getBooleanExtra("combined",true));
             }catch(Throwable error){
                 result="Native mesh error: "+error;
                 try(FileWriter out=new FileWriter(new File(dir,"report.txt"),true)){out.write(result+"\n");}catch(Exception ignored){}
