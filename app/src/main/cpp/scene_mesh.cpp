@@ -4,6 +4,7 @@
 #define XR_USE_GRAPHICS_API_OPENGL_ES
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
+#include "android_depth_compat.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
