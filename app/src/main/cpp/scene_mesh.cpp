@@ -5,6 +5,7 @@
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 #include "android_depth_compat.h"
+#include "hybrid_fusion.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -19,6 +20,7 @@
 #include <thread>
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
 #include <cstdint>
 #include <limits>
 
@@ -122,9 +124,9 @@ static void writeMesh(const std::string& dir,const Capture& cap,std::ofstream& l
  <<" skipped="<<cap.skipped<<" snapshotXrTime="<<cap.time<<'\n';
 }
 
-struct DepthCell { double sx=0,sy=0,sz=0,weight=0;uint32_t left=0,right=0; };
+struct DepthCell { double sx=0,sy=0,sz=0,weight=0;uint32_t left=0,right=0; uint8_t accepted=0; };
 struct DepthCapture {
- static constexpr size_t maxPoints=2000000;
+ static constexpr size_t maxPoints=3000000;
  static constexpr float voxel=.01f;
  static constexpr uint8_t threshold=128;
  XrDepthSwapchainANDROID chain=XR_NULL_HANDLE;
@@ -136,6 +138,7 @@ struct DepthCapture {
  bool active=false;
  XrDepthSwapchainCreateFlagsANDROID flags=0;
  std::unordered_map<uint64_t,DepthCell> voxels;
+ std::vector<hybrid::Pair> validation;
  uint64_t frames=0,attempts=0,missing=0,errors=0,repeated=0,observations=0,dropped=0;
  uint64_t leftUsed=0,rightUsed=0,savedPairs=0,savedBytes=0;
  XrTime lastExposure=0;
@@ -243,7 +246,8 @@ struct DepthCapture {
   uint64_t frame=frames++;
   const auto now=Clock::now();
   uint64_t pairBytes=2*pixels*(4*uint64_t(!!im.rawDepthImage)+uint64_t(!!im.rawDepthConfidenceImage)+4*uint64_t(!!im.smoothDepthImage)+uint64_t(!!im.smoothDepthConfidenceImage));
-  bool save=savedPairs<10&&savedBytes+pairBytes<=24ULL*1024*1024&&(savedPairs==0||now-lastSaved>=std::chrono::seconds(3));
+  bool save=ar.exposureTimestamp!=0&&savedPairs<30&&savedBytes+pairBytes<=32ULL*1024*1024&&(savedPairs==0||now-lastSaved>=std::chrono::seconds(1));
+  hybrid::Pair keyframe;
   // The runtime owns the images. Consume or copy them before the next acquire.
   for(int eye=0;eye<2;eye++){
    const auto& view=ar.views[eye];const auto& q=view.pose.orientation;const auto& p=view.pose.position;const auto& f=view.fov;
@@ -282,6 +286,11 @@ struct DepthCapture {
    }
    if(eye)rightUsed+=used;else leftUsed+=used;
    if(save){
+    auto& image=keyframe.eyes[eye];image.origin={p.x,p.y,p.z};
+    image.r={m00,m01,m02,m10,m11,m12,m20,m21,m22};
+    image.l=l;image.right=r;image.up=u;image.down=d;image.width=side;image.height=side;
+    image.depth.assign(depths+off,depths+off+pixels);
+    if(conf)image.confidence.assign(conf+off,conf+off+pixels);
     std::string prefix=dir+"/"+stem(frame,eye);
     saveBuffer(prefix+"_smooth.f32",im.smoothDepthImage?im.smoothDepthImage+off:nullptr,pixels);
     saveBuffer(prefix+"_smooth.u8",im.smoothDepthConfidenceImage?im.smoothDepthConfidenceImage+off:nullptr,pixels);
@@ -291,7 +300,7 @@ struct DepthCapture {
    csv<<frame<<','<<(eye?"right":"left")<<','<<ar.exposureTimestamp<<','<<predicted<<','<<side<<','<<side<<','
       <<p.x<<','<<p.y<<','<<p.z<<','<<q.x<<','<<q.y<<','<<q.z<<','<<q.w<<','<<f.angleLeft<<','<<f.angleRight<<','<<f.angleUp<<','<<f.angleDown<<','<<int(save)<<','<<validDepth<<','<<used<<','<<int(conf!=nullptr)<<'\n';
   }
-  if(save){++savedPairs;savedBytes+=pairBytes;lastSaved=now;csv.flush();}
+  if(save){validation.push_back(std::move(keyframe));++savedPairs;savedBytes+=pairBytes;lastSaved=now;csv.flush();}
   if(frame%15==0){log<<"Depth pairs="<<frames<<" voxels="<<voxels.size()<<" exposureXrTime="<<ar.exposureTimestamp<<'\n';log.flush();}
   return true;
  }
@@ -303,7 +312,7 @@ struct DepthCapture {
   if(voxels.empty())return;
   const std::string temp=dir+"/native_depth.ply.tmp";
   std::ofstream f(temp,std::ios::binary|std::ios::trunc);
-  f<<"ply\nformat binary_little_endian 1.0\ncomment Native OpenXR depth; LOCAL metres; provisional axial top-down projection\n"
+  f<<"ply\nformat binary_little_endian 1.0\ncomment Native OpenXR depth; LOCAL metres; axial top-down projection\n"
    <<"element vertex "<<voxels.size()<<"\nproperty float x\nproperty float y\nproperty float z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n";
   for(const auto& entry:voxels){
    const auto& c=entry.second;
@@ -316,6 +325,88 @@ struct DepthCapture {
   log<<"Native depth PLY vertices="<<voxels.size()<<"\n";
  }
 };
+
+// Mesh and depth stay in the original shared LOCAL coordinate system.
+static hybrid::V hv(XrVector3f p){return {p.x,p.y,p.z};}
+static hybrid::V cellPoint(const DepthCell& c){return {float(c.sx/c.weight),float(c.sy/c.weight),float(c.sz/c.weight)};}
+static void writeHybrid(const std::string& dir,const Capture& mesh,DepthCapture& depth,std::ofstream& log){
+ if(depth.validation.empty()||depth.voxels.empty()){log<<"Hybrid fusion skipped: no usable depth keyframes\n";return;}
+ auto begin=Clock::now();
+ std::vector<hybrid::Tri> triangles;triangles.reserve(mesh.indices/3);
+ for(const auto& m:mesh.meshes)for(size_t i=0;i<m.indices.size();i+=3){
+  auto a=m.indices[i],b=m.indices[i+1],c=m.indices[i+2];uint8_t label=m.labels[a];
+  if(label!=m.labels[b]||label!=m.labels[c])label=0;
+  triangles.push_back({hv(m.vertices[a]),hv(m.vertices[b]),hv(m.vertices[c]),label});
+ }
+ hybrid::MeshIndex index(triangles);
+ uint64_t keptNear=0,keptDetail=0,rejected=0,conflictReject=0,missingSupport=0;
+ // Keyframes are distinct exposure times. Stereo eyes never count as two time votes.
+ for(auto& entry:depth.voxels){
+  auto& c=entry.second;auto p=cellPoint(c);if(!hybrid::finite(p)){++rejected;continue;}
+  auto votes=hybrid::count(p,depth.validation);
+  bool near=votes.support>0&&votes.conflict<votes.support&&index.within(p,.05f);
+  if(hybrid::accept(votes,near)){c.accepted=near?1:2;if(near)++keptNear;else ++keptDetail;}
+  else{++rejected;if(votes.conflict)++conflictReject;if(!votes.support)++missingSupport;}
+ }
+ log<<"Hybrid depth filter: keyframePairs="<<depth.validation.size()<<" inputVoxels="<<depth.voxels.size()
+    <<" nearMesh="<<keptNear<<" independentlySupported="<<keptDetail<<" rejected="<<rejected
+    <<" rejectedWithConflict="<<conflictReject<<" rejectedWithoutSupport="<<missingSupport<<"\n";log.flush();
+ // Fill gaps only with explicitly marked samples from the native mesh. These
+ // aren't new sensor observations. Don't fill where depth sees free space.
+ constexpr float fillVoxel=.02f;
+ constexpr size_t maxFill=500000,maxConsidered=1500000;
+ struct Fill {hybrid::V p;uint8_t label;};
+ std::vector<Fill> fill;fill.reserve(100000);
+ std::unordered_set<uint64_t> visited;visited.reserve(200000);
+ // Coarse occupancy avoids hundreds of hash probes per mesh sample.
+ std::unordered_set<uint64_t> acceptedBins;acceptedBins.reserve(200000);
+ for(const auto& e:depth.voxels)if(e.second.accepted)acceptedBins.insert(hybrid::key(cellPoint(e.second),fillVoxel));
+ uint64_t fillCovered=0,fillConflict=0;
+ auto depthNearby=[&](hybrid::V p){
+  int64_t x=int64_t(std::floor(p.x/fillVoxel)),y=int64_t(std::floor(p.y/fillVoxel)),z=int64_t(std::floor(p.z/fillVoxel));
+  // Same or face-adjacent 2cm cell: conservative gap fill, not a metric radius.
+  if(acceptedBins.count(hybrid::key(x,y,z)))return true;
+  for(int i=-1;i<=1;i+=2)if(acceptedBins.count(hybrid::key(x+i,y,z))||acceptedBins.count(hybrid::key(x,y+i,z))||acceptedBins.count(hybrid::key(x,y,z+i)))return true;
+  return false;
+ };
+ auto sampleMesh=[&](hybrid::V p,uint8_t label){
+  if(fill.size()>=maxFill||visited.size()>=maxConsidered||!hybrid::finite(p)||std::abs(p.x)>100||std::abs(p.y)>100||std::abs(p.z)>100)return;
+  if(!visited.insert(hybrid::key(p,fillVoxel)).second)return;
+  // Test against the accepted depth geometry, and reject mesh points that
+  // are contradicted by two or more distinct depth views.
+  auto votes=hybrid::count(p,depth.validation);
+  if(votes.conflict>=2&&votes.conflict>votes.support){++fillConflict;return;}
+  if(depthNearby(p)){++fillCovered;return;}
+  fill.push_back({p,label});
+ };
+ for(const auto& t:triangles){
+  if(fill.size()>=maxFill||visited.size()>=maxConsidered)break;
+  float edge=std::sqrt(std::max({hybrid::norm2(t.a-t.b),hybrid::norm2(t.b-t.c),hybrid::norm2(t.c-t.a)}));
+  if(!std::isfinite(edge)||edge<1e-6f)continue;
+  int n=int(std::clamp(std::ceil(edge/fillVoxel),1.f,48.f));
+  for(int i=0;i<=n;i++)for(int j=0;j<=n-i;j++){
+   float u=float(i)/n,v=float(j)/n;sampleMesh(t.a+(t.b-t.a)*u+(t.c-t.a)*v,t.semantic);
+  }
+ }
+ const std::string tmp=dir+"/hybrid_cloud.ply.tmp";
+ std::ofstream out(tmp,std::ios::binary|std::ios::trunc);
+ const auto total=keptNear+keptDetail+fill.size();
+ out<<"ply\nformat binary_little_endian 1.0\ncomment V4.7 confidence-filtered native depth and separately marked native mesh gap samples; LOCAL metres\n"
+    <<"comment blue=depth near mesh; green=depth supported by multiple exposures away from mesh; gold=mesh-derived sample\n"
+    <<"element vertex "<<total<<"\nproperty float x\nproperty float y\nproperty float z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n";
+ auto write=[&](hybrid::V p,uint8_t r,uint8_t g,uint8_t b){
+  float xyz[]={p.x,p.y,p.z};uint8_t rgb[]={r,g,b};
+  out.write(reinterpret_cast<const char*>(xyz),sizeof(xyz));out.write(reinterpret_cast<const char*>(rgb),3);
+ };
+ for(const auto& entry:depth.voxels){const auto& c=entry.second;if(c.accepted==1)write(cellPoint(c),50,155,255);else if(c.accepted==2)write(cellPoint(c),45,220,125);}
+ for(const auto& f:fill)write(f.p,235,175,70);
+ out.close();
+ if(!out||std::rename(tmp.c_str(),(dir+"/hybrid_cloud.ply").c_str())!=0)throw std::runtime_error("Hybrid PLY write failed");
+ log<<"Hybrid PLY vertices="<<total<<" depthNear="<<keptNear<<" depthDetail="<<keptDetail<<" meshFill="<<fill.size()
+    <<" meshFillCovered="<<fillCovered<<" meshFillConflict="<<fillConflict<<" meshFillCapReached="<<(fill.size()>=maxFill||visited.size()>=maxConsidered)
+    <<" fusionMs="<<std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-begin).count()
+    <<" meshDistanceThresholdM=0.05; input voxelM=0.01; mesh sample voxelM=0.02; gap fill excludes same/face-adjacent occupied cells; no point snapping; no calibrated absolute accuracy claim\n";
+}
 
 static void run(JNIEnv* env,jobject activity,const std::string& dir,int duration,bool combined,std::ofstream& log){
  XrResources x;
@@ -343,7 +434,7 @@ static void run(JNIEnv* env,jobject activity,const std::string& dir,int duration
  XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO};ci.next=&ai;
  std::snprintf(ci.applicationInfo.applicationName,XR_MAX_APPLICATION_NAME_SIZE,"GalaxyXR Scene Mesh");
  std::snprintf(ci.applicationInfo.engineName,XR_MAX_ENGINE_NAME_SIZE,"Native mesh probe");
- ci.applicationInfo.applicationVersion=46;ci.applicationInfo.apiVersion=XR_MAKE_VERSION(1,0,0);
+ ci.applicationInfo.applicationVersion=47;ci.applicationInfo.apiVersion=XR_MAKE_VERSION(1,0,0);
  ci.enabledExtensionCount=static_cast<uint32_t>(names.size());ci.enabledExtensionNames=names.data();
  check(xrCreateInstance(&ci,&x.instance),"xrCreateInstance");
  XrSystemGetInfo gi{XR_TYPE_SYSTEM_GET_INFO};gi.formFactor=XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
@@ -486,8 +577,8 @@ static void run(JNIEnv* env,jobject activity,const std::string& dir,int duration
  }
  log<<"Cancelled="<<cancelled<<"\n";
  if(best.vertices)writeMesh(dir,best,log);else log<<"No nonempty tracking snapshot received\n";
- if(combined)depth.finish(log);
- log<<"Coordinate frame: same LOCAL XrSpace for mesh and native depth; no registration correction. Depth pose is runtime-provided, exposure and predicted display timestamps saved separately. Vertical orientation provisional.\n";
+ if(combined){depth.finish(log);try{writeHybrid(dir,best,depth,log);}catch(const std::exception& e){log<<"Hybrid fusion unavailable; original exports retained: "<<e.what()<<"\n";}}
+ log<<"Coordinate frame: same LOCAL XrSpace for mesh and native depth; no registration correction. Depth pose is runtime-provided, exposure and predicted display timestamps saved separately. Axial top-down projection validated against V4.6 mesh; absolute accuracy unverified.\n";
 }
 extern "C" JNIEXPORT void JNICALL Java_com_anthkeller_xrcameraprobe_MeshActivity_cancelNative(JNIEnv*,jobject){cancelled=true;}
 extern "C" JNIEXPORT jstring JNICALL Java_com_anthkeller_xrcameraprobe_MeshActivity_scanNative(JNIEnv* env,jobject activity,jstring path,jint duration,jboolean combined){
@@ -495,7 +586,8 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_anthkeller_xrcameraprobe_MeshActiv
  const char* c=env->GetStringUTFChars(path,nullptr);if(!c)return nullptr;std::string dir(c);env->ReleaseStringUTFChars(path,c);
  std::ofstream log(dir+"/report.txt",std::ios::trunc);
  std::string result;
- try{log<<"Galaxy XR V4.6 native scene mesh + depth\n";run(env,activity,dir,duration,combined==JNI_TRUE,log);result="Native capture finished; see report";}
+ try{log<<"Galaxy XR V4.7 native mesh + depth hybrid reconstruction\n";run(env,activity,dir,duration,combined==JNI_TRUE,log);result="Native capture finished; see report";}
  catch(const std::exception& e){result=std::string("Native mesh probe: ")+e.what();log<<result<<'\n';}
  log.flush();return env->NewStringUTF(result.c_str());
 }
+

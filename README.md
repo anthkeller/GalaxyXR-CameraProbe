@@ -1,5 +1,27 @@
 # GalaxyXR-CameraProbe
 
+## V4.7: precision hybrid reconstruction
+
+Based on verified V4.6 Galaxy XR native scene-mesh and 320×320 stereo depth capture. Choose **V4.7 Precision hybrid capture (30 sec)**, stay seated and look slowly around the space. Allow additional processing after the scan, then export the native mesh ZIP.
+
+- Preserves the runtime triangle mesh and the original confidence-weighted 1 cm voxel cloud separately.
+- Increases the native voxel capacity to 3 million; saves up to 30 stereo depth keyframes (32 MiB limit for their original runtime buffers).
+- Reprojects each depth voxel centroid into the captured keyframes. The two eyes of a single exposure count as one temporal vote. Points seen in observed free space are considered inconsistent; occluded points are not penalized.
+- Accepts points within 5 cm of the native mesh if a keyframe agrees and none contradict it, or points with at least two supporting distinct exposures and fewer contradictions than supports even when the mesh is absent or disagrees.
+- Samples native triangles at approximately 2 cm for uncovered areas, excluding conflicting free-space evidence and locations close to accepted depth occupancy. This is a separate source, not additional measured depth. No point is snapped onto the mesh.
+- Exports **hybrid_cloud.ply** with blue (mesh-supported depth), green (repeat-supported depth beyond mesh), gold (mesh-derived gap samples), alongside scene_mesh.ply, native_depth.ply, depth metadata, retained depth images and report. Colors indicate provenance, not real RGB. Original native mesh and native depth remain available even if hybrid processing fails.
+
+Offline prototype on one V4.6 scan (five alternating retained stereo pairs reconstructed at 1 cm, five held out): 84,036 unfiltered candidate voxels, 44,501 retained; median distance to runtime mesh 4.94 → 2.41 cm, held-out support 35.2 → 48.9%, held-out free-space contradiction 10.2 → 6.2%. This is consistency evidence, not a calibrated accuracy measurement, and filtering can remove legitimate details. The test uses an approximate nearest-triangle search; the native implementation uses a bounded exact triangle search. The app is not yet device-tested. The hybrid cloud is not a watertight print-ready mesh or TSDF reconstruction.
+
+Future direction: structured architectural planes and semantic object geometry as a separate output, informed by public SceneScript research; edge-aware RGB/depth fusion when camera calibration is verified. The measured point cloud remains the primary output.
+
+Host-side geometry test:
+```sh
+g++ -std=c++17 -O2 -Wall -Wextra -Iapp/src/main/cpp tools/test_hybrid_fusion.cpp -o /tmp/test_hybrid_fusion
+/tmp/test_hybrid_fusion
+```
+
+
 Native Android XR camera and depth-sensor research toolkit for the Samsung Galaxy XR, with the long-term goal of enabling spatial capture, point-cloud generation and textured 3D reconstruction.
 
 ## Project objective
@@ -124,3 +146,4 @@ PGM preserves grayscale samples and may require a dedicated viewer or conversion
 This is an experimental research project, not a production scanner. Advertised camera capabilities do not guarantee accessible or calibrated sensor data. Depth accuracy, camera synchronization and reconstruction quality remain unverified. Captures can contain private environmental imagery; review diagnostic archives before sharing them publicly.
 
 This independent project is not affiliated with Samsung, Google or Meta.
+

@@ -20,7 +20,7 @@ public final class MeshActivity extends Activity {
         super.onCreate(saved);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         TextView text=new TextView(this);
-        text.setText("Native scene capture: stay seated and look around slowly. Capture ends automatically.");
+        text.setText("Native scene capture: stay seated and look around slowly. Capture ends automatically; hybrid processing may take additional time. Wait until this activity closes before exporting.");
         setContentView(text);
         if(checkSelfPermission("android.permission.SCENE_UNDERSTANDING_FINE")!=PackageManager.PERMISSION_GRANTED){
             Toast.makeText(this,"Scene understanding permission required",Toast.LENGTH_LONG).show();
@@ -33,6 +33,8 @@ public final class MeshActivity extends Activity {
         started=true;
         File dir=new File(getFilesDir(),"native_mesh_"+System.currentTimeMillis());
         if(!dir.mkdirs()){finish();return;}
+        final File marker=new File(dir,"capture_in_progress");
+        try{if(!marker.createNewFile()){finish();return;}}catch(java.io.IOException e){finish();return;}
         active=true;
         new Thread(()->{
             String result;
@@ -44,6 +46,7 @@ public final class MeshActivity extends Activity {
                 result="Native mesh error: "+error;
                 try(FileWriter out=new FileWriter(new File(dir,"report.txt"),true)){out.write(result+"\n");}catch(Exception ignored){}
             }
+            marker.delete();
             active=false;
             final String note=result;
             runOnUiThread(()->{
@@ -61,3 +64,4 @@ public final class MeshActivity extends Activity {
         else super.onBackPressed();
     }
 }
+
