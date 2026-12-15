@@ -54,7 +54,9 @@ class SpatialActivity : ComponentActivity() {
   val confidence=Spinner(this);confidence.adapter=ArrayAdapter(this,android.R.layout.simple_spinner_dropdown_item,listOf("Confidence 128","Confidence 64","Confidence 192"));layout.addView(confidence)
   val quality=Spinner(this);quality.adapter=ArrayAdapter(this,android.R.layout.simple_spinner_dropdown_item,listOf("Standard: 25%, 2M","High detail: 50%, 5M","Maximum: 100%, 10M","Experimental: 100%, 20M"));layout.addView(quality)
   val nativeToggle=Switch(this).apply{text="Native C++ fusion (experimental)";isChecked=true};layout.addView(nativeToggle)
-  button("Start 3D scan (smooth stereo)") { if(job?.isCompleted!=false && !exporting){voxel=listOf(0.02f,0.01f,0.005f)[resolution.selectedItemPosition];threshold=listOf(128,64,192)[confidence.selectedItemPosition];sampling=listOf(25,50,100,100)[quality.selectedItemPosition];capacity=listOf(2000000,5000000,10000000,20000000)[quality.selectedItemPosition];probe(true,false,true,nativeToggle.isChecked)} }
+  val eyeMode=Spinner(this);eyeMode.adapter=ArrayAdapter(this,android.R.layout.simple_spinner_dropdown_item,listOf("Stereo","Left eye only","Right eye only"));layout.addView(eyeMode)
+  val stationary=Switch(this).apply{text="Stationary diagnostic (hold headset still, 10 seconds)";isChecked=false};layout.addView(stationary)
+  button("Start 3D scan (smooth depth)") { if(job?.isCompleted!=false && !exporting){voxel=listOf(0.02f,0.01f,0.005f)[resolution.selectedItemPosition];threshold=listOf(128,64,192)[confidence.selectedItemPosition];sampling=listOf(25,50,100,100)[quality.selectedItemPosition];capacity=listOf(2000000,5000000,10000000,20000000)[quality.selectedItemPosition];probe(true,false,true,nativeToggle.isChecked,eyeMode.selectedItemPosition,stationary.isChecked)} }
   button("Export point cloud PLY") { if(job?.isCompleted==false||exporting)log("Stop and wait before exporting") else if((cloud?.size?:0)==0)log("No points captured") else plyPicker.launch("GalaxyXR-"+System.currentTimeMillis()+".ply") }
   button("Show scan summary") { log(if(scanSummary.isBlank()) "No scan summary" else scanSummary) }
   button("Copy scan summary") { val summary=scanSummary.ifBlank{File(filesDir,"scan_summary.txt").takeIf{it.exists()}?.readText()?:"No scan summary"};val clipboard=getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager;clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Scan summary",summary));Toast.makeText(this,"Summary copied",Toast.LENGTH_SHORT).show() }
@@ -70,7 +72,7 @@ class SpatialActivity : ComponentActivity() {
   output=TextView(this); layout.addView(output)
   log("Jetpack XR spatial diagnostic; depth and viewpoint samples are not guaranteed synchronized")
  }
- private fun probe(smooth:Boolean, record:Boolean=false,scan:Boolean=false,useNative:Boolean=true) {
+ private fun probe(smooth:Boolean, record:Boolean=false,scan:Boolean=false,useNative:Boolean=true,eyeMode:Int=0,stationary:Boolean=false) {
   if(job?.isCompleted==false || exporting)return
   if(permissions.any { checkSelfPermission(it)!=PackageManager.PERMISSION_GRANTED }) { requestPermissions(permissions,71); log("Grant permissions then retry"); return }
   if(scan){cloud?.close();cloud=CloudScan(voxel,threshold,sampling,capacity,useNative);peakHeap=0;scanStarted=SystemClock.elapsedRealtime();scanSummary=""}
@@ -91,6 +93,17 @@ class SpatialActivity : ComponentActivity() {
     val dir=if(record) File(filesDir,"spatial-"+System.currentTimeMillis()).apply { mkdirs(); captureDir=this; File(this,"format.txt").writeText("Depth: float32 little endian, confidence: uint8; buffer order as supplied by XR SDK. Pose/FOV sampled separately, not synchronized. Mode="+if(smooth) "smooth" else "raw") } else null
     var frame=0
     var duplicates=0L
+    var leftSamples=0;var rightSamples=0
+    var maxTranslation=0.0;var maxRotation=0.0
+    val initialPose=HashMap<String,List<Double>>()
+    val numberPattern=Regex("[-+]?(?:[0-9]*\\.[0-9]+|[0-9]+)(?:[eE][-+]?[0-9]+)?")
+    fun track(eye:String,pose:String){
+     val p=numberPattern.findAll(pose).map{it.value.toDouble()}.toList();if(p.size!=7)return
+     val a=initialPose.getOrPut(eye){p}
+     maxTranslation=maxOf(maxTranslation,kotlin.math.sqrt((0..2).sumOf{(p[it]-a[it])*(p[it]-a[it])}))
+     val dot=(3..6).sumOf{p[it]*a[it]};val n=kotlin.math.sqrt((3..6).sumOf{p[it]*p[it]}*(3..6).sumOf{a[it]*a[it]})
+     if(n>0)maxRotation=maxOf(maxRotation,2*kotlin.math.acos(kotlin.math.abs(dot/n).coerceIn(0.0,1.0))*180/Math.PI)
+    }
     var maxStereoReadNs=0L
     data class EyeSample(val eye:String,val depth:java.nio.FloatBuffer,val confidence:ByteBuffer?,val width:Int,val height:Int,val pose:String,val fov:String)
     val previous=HashMap<String,Pair<Int,String>>()
@@ -100,6 +113,7 @@ class SpatialActivity : ComponentActivity() {
      val frameTime=SystemClock.elapsedRealtimeNanos()
      val pending=ArrayList<EyeSample>(2)
      for((eye,depth,view) in listOf(Triple("left",left,lv),Triple("right",right,rv))) {
+      if(scan && ((eyeMode==1 && eye!="left") || (eyeMode==2 && eye!="right")))continue
       val d=depth.state.value; val v=view.state.value
       val b=(if(smooth)d.smoothDepthMap else d.rawDepthMap)?.duplicate()
       val c=(if(smooth)d.smoothConfidenceMap else d.rawConfidenceMap)?.duplicate()
@@ -130,13 +144,16 @@ class SpatialActivity : ComponentActivity() {
         val signature=Pair(31*sample.depth.hashCode()+(sample.confidence?.hashCode()?:0),sample.pose+"|"+sample.fov)
         if(previous[sample.eye]==signature){duplicates++;continue}
         previous[sample.eye]=signature
+        track(sample.eye,sample.pose)
+        if(sample.eye=="left")leftSamples++ else rightSamples++
         cloud?.add(sample.depth,sample.confidence,sample.width,sample.height,sample.pose,sample.fov)
        }
       }
      }
      frame++
-     if(scan){val seconds=(SystemClock.elapsedRealtime()-started)/1000.0;val rt=Runtime.getRuntime();val heap=rt.totalMemory()-rt.freeMemory();peakHeap=maxOf(peakHeap,heap);scanSummary="Duration seconds: $seconds\nFrames: $frame\nFPS: "+frame/maxOf(seconds,0.001)+"\nVoxel meters: $voxel\nConfidence: $threshold\nSampling percent: $sampling\nCapacity: $capacity\nPoints: "+cloud?.size+"\nObservations: "+cloud?.observations+"\nCapacity or heap drops: "+cloud?.capped+"\nCapacity drops: "+cloud?.capacityDrops+"\nMemory drops: "+cloud?.memoryDrops+"\nSpatial chunks: "+cloud?.chunkCount+"\nRepeated eye samples skipped: $duplicates\nPeak sampled heap bytes: $peakHeap\nMax heap bytes: "+rt.maxMemory()+"\nMax stereo snapshot read ms: "+maxStereoReadNs/1000000.0+"\nEngine: "+cloud?.engine+"\nNative voxel bytes: "+cloud?.nativeBytes+"\nPeak native voxel allocation bytes: "+cloud?.nativePeak+"\nPose synchronization unverified"
+     if(scan){val seconds=(SystemClock.elapsedRealtime()-started)/1000.0;val rt=Runtime.getRuntime();val heap=rt.totalMemory()-rt.freeMemory();peakHeap=maxOf(peakHeap,heap);scanSummary="Duration seconds: $seconds\nFrames: $frame\nFPS: "+frame/maxOf(seconds,0.001)+"\nVoxel meters: $voxel\nConfidence: $threshold\nSampling percent: $sampling\nCapacity: $capacity\nPoints: "+cloud?.size+"\nObservations: "+cloud?.observations+"\nCapacity or heap drops: "+cloud?.capped+"\nCapacity drops: "+cloud?.capacityDrops+"\nMemory drops: "+cloud?.memoryDrops+"\nSpatial chunks: "+cloud?.chunkCount+"\nRepeated eye samples skipped: $duplicates\nPeak sampled heap bytes: $peakHeap\nMax heap bytes: "+rt.maxMemory()+"\nMax stereo snapshot read ms: "+maxStereoReadNs/1000000.0+"\nEngine: "+cloud?.engine+"\nNative voxel bytes: "+cloud?.nativeBytes+"\nPeak native voxel allocation bytes: "+cloud?.nativePeak+"\nEye mode: "+listOf("Stereo","Left","Right")[eyeMode]+"\nStationary diagnostic: $stationary\nLeft samples: $leftSamples\nRight samples: $rightSamples\nMax translation from initial pose m: $maxTranslation\nMax rotation from initial pose deg: $maxRotation\nPose synchronization unverified"
       status.text="Frames: $frame | %.1f s | %.1f FPS".format(seconds,frame/maxOf(seconds,0.001))+"\nPoints: "+cloud?.size+" | Observations: "+cloud?.observations+" | Capacity drops: "+cloud?.capped+"\nHeap: "+heap/1048576+" / "+rt.maxMemory()/1048576+" MiB | Memory guard: "+cloud?.memoryLimited}
+     if(scan && stationary && SystemClock.elapsedRealtime()-started>=10000)break
     }
     log("Spatial test complete")
    } catch(e:CancellationException){log("Spatial recording stopped");throw e} catch(e:Throwable){log("Spatial error: "+e.stackTraceToString())} finally {if(scan){withContext(NonCancellable+Dispatchers.IO){File(filesDir,"scan_summary.txt").writeText(scanSummary)};log(scanSummary)};scanActive=false}
