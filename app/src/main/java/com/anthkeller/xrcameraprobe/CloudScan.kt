@@ -5,7 +5,13 @@ import java.nio.ByteOrder
 import java.io.OutputStream
 import kotlin.math.*
 
-class CloudScan(val voxel:Float,val threshold:Int,val sampling:Int=25,val capacity:Int=2000000) {
+class CloudScan(val voxel:Float,val threshold:Int,val sampling:Int=25,val capacity:Int=2000000, useNative:Boolean=true) {
+ private val native=if(useNative) try{NativeCloud(capacity)}catch(e:LinkageError){null}catch(e:Exception){null} else null
+ private var nativeStats=LongArray(7)
+ val engine get()=if(native!=null) "C++" else "Kotlin"
+ val nativeBytes get()=nativeStats[5]
+ val nativePeak get()=nativeStats[6]
+ fun close(){native?.close()}
  private class Chunk { var keys=LongArray(1024);var values=FloatArray(4096);var count=0 }
  private val chunks=HashMap<Long,Chunk>()
  private var count=0
@@ -14,8 +20,8 @@ class CloudScan(val voxel:Float,val threshold:Int,val sampling:Int=25,val capaci
  var memoryDrops=0L; private set
  val capped get()=capacityDrops+memoryDrops
  val memoryLimited get()=memoryDrops>0
- val chunkCount get()=chunks.size
- val size get()=count
+ val chunkCount get()=if(native!=null)nativeStats[4].toInt() else chunks.size
+ val size get()=if(native!=null)nativeStats[0].toInt() else count
  private fun slot(key:Long, table:LongArray):Int {
   var z=key;z=(z xor (z ushr 33))*-49064778989728563L;z=(z xor (z ushr 33))*-4265267296055464877L;z=z xor (z ushr 33)
   var i=z.toInt() and (table.size-1)
@@ -39,6 +45,7 @@ class CloudScan(val voxel:Float,val threshold:Int,val sampling:Int=25,val capaci
   val norm=sqrt(qx*qx+qy*qy+qz*qz+qw*qw); require(norm in 0.9..1.1)
   val a=qx/norm;val e=qy/norm;val g=qz/norm;val j=qw/norm
   val l=tan(f[0]);val r=tan(f[1]);val u=tan(f[2]);val d=tan(f[3])
+  val batch=if(native!=null)FloatArray(w*h*7) else null;var batchCount=0
   for(y in 0 until h step (if(sampling==25) 2 else 1)) for(x in 0 until w step (if(sampling==100) 1 else 2)){
    val sx=if(sampling==50) x+(y and 1) else x;if(sx>=w)continue
    val i=y*w+sx;val z=b.get(i).toDouble();val conf=if(c!=null&&i<c.limit()) c.get(i).toInt() and 255 else 255
@@ -48,6 +55,7 @@ class CloudScan(val voxel:Float,val threshold:Int,val sampling:Int=25,val capaci
    val xx=(px+j*vx+e*vz-g*vy+tx).toFloat();val yy=(py+j*vy+g*vx-a*vz+ty).toFloat();val zz=(pz+j*vz+a*vy-e*vx+tz).toFloat()
    val ix=floor(xx/voxel).toLong();val iy=floor(yy/voxel).toLong();val iz=floor(zz/voxel).toLong()
    if(ix !in -1048576L..1048575L||iy !in -1048576L..1048575L||iz !in -1048576L..1048575L)continue
+   if(batch!=null){val o=batchCount++*7;batch[o]=ix.toFloat();batch[o+1]=iy.toFloat();batch[o+2]=iz.toFloat();batch[o+3]=xx;batch[o+4]=yy;batch[o+5]=zz;batch[o+6]=max(1,conf)/255f;continue}
    val key=((ix and 2097151L) shl 42) or ((iy and 2097151L) shl 21) or (iz and 2097151L)
    val weight=max(1,conf)/255f;val encoded=key+1;observations++
    val ck=((ix shr 6 and 2097151L) shl 42) or ((iy shr 6 and 2097151L) shl 21) or (iz shr 6 and 2097151L)
@@ -60,8 +68,10 @@ class CloudScan(val voxel:Float,val threshold:Int,val sampling:Int=25,val capaci
     ch.keys[idx]=encoded;val o=idx*4;ch.values[o]=xx;ch.values[o+1]=yy;ch.values[o+2]=zz;ch.values[o+3]=weight;ch.count++;count++
    }else{val o=idx*4;val t=weight/(ch.values[o+3]+weight);ch.values[o]+=(xx-ch.values[o])*t;ch.values[o+1]+=(yy-ch.values[o+1])*t;ch.values[o+2]+=(zz-ch.values[o+2])*t;ch.values[o+3]+=weight}
   }
+  if(batch!=null){native!!.add(batch,batchCount);nativeStats=native.snapshot();observations=nativeStats[1];capacityDrops=nativeStats[2];memoryDrops=nativeStats[3]}
  }
  fun write(out:OutputStream){
+  if(native!=null){out.write(("ply\nformat binary_little_endian 1.0\nelement vertex "+size+"\nproperty float x\nproperty float y\nproperty float z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n").toByteArray());native.write(out);return}
   var lo=Float.POSITIVE_INFINITY;var hi=Float.NEGATIVE_INFINITY;for(ch in chunks.values)for(i in ch.keys.indices)if(ch.keys[i]!=0L){lo=min(lo,ch.values[i*4+1]);hi=max(hi,ch.values[i*4+1])}
   out.write(("ply\nformat binary_little_endian 1.0\nelement vertex "+size+"\nproperty float x\nproperty float y\nproperty float z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n").toByteArray())
   val b=ByteBuffer.allocate(15).order(ByteOrder.LITTLE_ENDIAN)
