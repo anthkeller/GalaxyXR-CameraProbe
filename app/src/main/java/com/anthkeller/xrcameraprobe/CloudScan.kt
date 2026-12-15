@@ -4,6 +4,8 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.io.OutputStream
 import kotlin.math.*
+import androidx.xr.runtime.math.Pose
+import androidx.xr.runtime.math.FieldOfView
 
 class CloudScan(val voxel:Float,val threshold:Int,val sampling:Int=25,val capacity:Int=2000000, useNative:Boolean=true) {
  private val native=if(useNative) try{NativeCloud(capacity)}catch(e:LinkageError){null}catch(e:Exception){null} else null
@@ -36,15 +38,14 @@ class CloudScan(val voxel:Float,val threshold:Int,val sampling:Int=25,val capaci
   for(i in ch.keys.indices)if(ch.keys[i]!=0L){val j=slot(ch.keys[i],nk);nk[j]=ch.keys[i];System.arraycopy(ch.values,i*4,nv,j*4,4)}
   ch.keys=nk;ch.values=nv;return true
  }
- private fun numbers(s:String)=Regex("[-+]?(?:[0-9]*\\.[0-9]+|[0-9]+)(?:[eE][-+]?[0-9]+)?").findAll(s).map{it.value.toDouble()}.toList()
- fun add(b:FloatBuffer,c:ByteBuffer?,w:Int,h:Int,pose:String,fov:String) {
-  val p=numbers(pose); val f=numbers(fov)
-  require(p.size==7 && f.size==4 && w>0 && h>0 && b.limit()>=w*h) {"Unexpected pose/FOV or depth layout"}
-  val (tx,ty,tz)=p
-  val qx=p[3];val qy=p[4];val qz=p[5];val qw=p[6]
-  val norm=sqrt(qx*qx+qy*qy+qz*qz+qw*qw); require(norm in 0.9..1.1)
+ fun add(b:FloatBuffer,c:ByteBuffer?,w:Int,h:Int,pose:Pose,fov:FieldOfView) {
+  require(w>0 && h>0 && b.limit()>=w.toLong()*h) {"Unexpected depth layout"}
+  val tx=pose.translation.x.toDouble();val ty=pose.translation.y.toDouble();val tz=pose.translation.z.toDouble()
+  val qx=pose.rotation.x.toDouble();val qy=pose.rotation.y.toDouble();val qz=pose.rotation.z.toDouble();val qw=pose.rotation.w.toDouble()
+  val norm=sqrt(qx*qx+qy*qy+qz*qz+qw*qw);require(norm in 0.9..1.1)
   val a=qx/norm;val e=qy/norm;val g=qz/norm;val j=qw/norm
-  val l=tan(f[0]);val r=tan(f[1]);val u=tan(f[2]);val d=tan(f[3])
+  val l=tan(fov.angleLeft.toDouble());val r=tan(fov.angleRight.toDouble());val u=tan(fov.angleUp.toDouble());val d=tan(fov.angleDown.toDouble())
+  require(listOf(tx,ty,tz,l,r,u,d).all{it.isFinite()} && l<r && d<u) {"Invalid viewpoint"}
   val batch=if(native!=null)FloatArray(w*h*7) else null;var batchCount=0
   for(y in 0 until h step (if(sampling==25) 2 else 1)) for(x in 0 until w step (if(sampling==100) 1 else 2)){
    val sx=if(sampling==50) x+(y and 1) else x;if(sx>=w)continue
@@ -71,10 +72,18 @@ class CloudScan(val voxel:Float,val threshold:Int,val sampling:Int=25,val capaci
   if(batch!=null){native!!.add(batch,batchCount);nativeStats=native.snapshot();observations=nativeStats[1];capacityDrops=nativeStats[2];memoryDrops=nativeStats[3]}
  }
  fun write(out:OutputStream){
-  if(native!=null){out.write(("ply\nformat binary_little_endian 1.0\nelement vertex "+size+"\nproperty float x\nproperty float y\nproperty float z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n").toByteArray());native.write(out);return}
+  writeHeader(out,size)
+  writeVertices(out)
+ }
+ fun writeVertices(out:OutputStream,color:Int=-1){
+  if(native!=null){native.write(out,color);return}
   var lo=Float.POSITIVE_INFINITY;var hi=Float.NEGATIVE_INFINITY;for(ch in chunks.values)for(i in ch.keys.indices)if(ch.keys[i]!=0L){lo=min(lo,ch.values[i*4+1]);hi=max(hi,ch.values[i*4+1])}
-  out.write(("ply\nformat binary_little_endian 1.0\nelement vertex "+size+"\nproperty float x\nproperty float y\nproperty float z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n").toByteArray())
   val b=ByteBuffer.allocate(15).order(ByteOrder.LITTLE_ENDIAN)
-  for(ch in chunks.values)for(i in ch.keys.indices){if(ch.keys[i]==0L)continue;val values=ch.values;val o=i*4;val t=((values[o+1]-lo)/max(0.001f,hi-lo)).coerceIn(0f,1f);b.clear();b.putFloat(values[o]);b.putFloat(values[o+1]);b.putFloat(values[o+2]);b.put((255*t).toInt().toByte());b.put((255*(1-abs(2*t-1))).toInt().toByte());b.put((255*(1-t)).toInt().toByte());out.write(b.array())}
+  for(ch in chunks.values)for(i in ch.keys.indices){if(ch.keys[i]==0L)continue;val values=ch.values;val o=i*4;val t=((values[o+1]-lo)/max(0.001f,hi-lo)).coerceIn(0f,1f);b.clear();b.putFloat(values[o]);b.putFloat(values[o+1]);b.putFloat(values[o+2]);if(color>=0){b.put((color shr 16).toByte());b.put((color shr 8).toByte());b.put(color.toByte())}else{b.put((255*t).toInt().toByte());b.put((255*(1-abs(2*t-1))).toInt().toByte());b.put((255*(1-t)).toInt().toByte())};out.write(b.array())}
+ }
+ companion object {
+  fun writeHeader(out:OutputStream,count:Int){
+   out.write(("ply\nformat binary_little_endian 1.0\nelement vertex "+count+"\nproperty float x\nproperty float y\nproperty float z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n").toByteArray())
+  }
  }
 }

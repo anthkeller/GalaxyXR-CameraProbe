@@ -6,6 +6,23 @@ Native Android XR camera and depth-sensor research toolkit for the Samsung Galax
 
 GalaxyXR-CameraProbe investigates which environmental cameras and depth streams are accessible to third-party applications through Android Camera2. It provides a reproducible way to enumerate sensors, inspect camera metadata, capture frames and export measurements for analysis. The project is intended to establish the acquisition and calibration pipeline needed for a native Galaxy XR 3D scanner, without relying on converted Meta Quest applications.
 
+## V4.4 stereo projection calibration
+
+The V4.4 branch extends the working V4.3 capture engine with typed XR viewpoint pose/FOV values, a per-pair stationary motion gate, and an archive containing the original per-eye and fused PLYs plus a blue-left/orange-right overlay. It also saves up to eight accepted stereo depth/confidence snapshot pairs (32 MiB raw payload cap) and typed pose/FOV CSV data, so projection hypotheses can be compared offline.
+
+On the headset: open the spatial diagnostics, grant permissions, select **Start V4.4 stereo calibration (10 seconds)**, face a wall or room corner, and keep the headset as still as possible. When it ends, select **Export paired calibration ZIP**. The ZIP includes `stereo_overlay.ply` and paired frame buffers. Export before starting another scan, which clears the calibration.
+
+To analyze an exported archive (Python 3 and NumPy):
+
+```sh
+python tools/analyze_stereo_calibration.py --self-test
+python tools/analyze_stereo_calibration.py XRCalibration-EXAMPLE.zip
+```
+
+The analysis compares axial/radial depth and vertical row orientation hypotheses using reciprocal in-frustum projections and local point-to-plane residuals on continuous target surfaces. Coverage is reported with residuals; occlusion and depth/pose timing may still contribute error. Stereo agreement alone cannot prove the row orientation. The Android XR Depth.State API describes depth from the image plane, so axial depth remains the default. No automatic registration correction is applied.
+
+Long-term: investigate native OpenXR [scene meshing](https://developer.android.com/develop/xr/openxr/extensions/XR_ANDROID_scene_meshing) and [depth textures](https://developer.android.com/develop/xr/openxr/extensions/XR_ANDROID_depth_texture) for runtime-generated geometry and depth-specific view metadata. Device support must be checked at runtime.
+
 ## Development status
 
 | Capability | Status |
