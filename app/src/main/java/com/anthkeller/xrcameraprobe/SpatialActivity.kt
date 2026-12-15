@@ -56,6 +56,8 @@ class SpatialActivity : ComponentActivity() {
   button("Start 3D scan (smooth stereo)") { if(job?.isCompleted!=false && !exporting){voxel=listOf(0.02f,0.01f,0.005f)[resolution.selectedItemPosition];threshold=listOf(128,64,192)[confidence.selectedItemPosition];sampling=listOf(25,50,100)[quality.selectedItemPosition];capacity=listOf(2000000,5000000,10000000)[quality.selectedItemPosition];probe(true,false,true)} }
   button("Export point cloud PLY") { if(job?.isCompleted==false||exporting)log("Stop and wait before exporting") else if((cloud?.size?:0)==0)log("No points captured") else plyPicker.launch("GalaxyXR-"+System.currentTimeMillis()+".ply") }
   button("Show scan summary") { log(if(scanSummary.isBlank()) "No scan summary" else scanSummary) }
+  button("Copy scan summary") { val summary=scanSummary.ifBlank{File(filesDir,"scan_summary.txt").takeIf{it.exists()}?.readText()?:"No scan summary"};val clipboard=getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager;clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Scan summary",summary));Toast.makeText(this,"Summary copied",Toast.LENGTH_SHORT).show() }
+  button("Share scan summary") { val summary=scanSummary.ifBlank{File(filesDir,"scan_summary.txt").takeIf{it.exists()}?.readText()?:"No scan summary"};startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply{type="text/plain";putExtra(Intent.EXTRA_TEXT,summary)},"Share scan summary")) }
   button("Request spatial permissions") { requestPermissions(permissions, 71) }
   button("Test raw stereo depth") { probe(false) }
   button("Test smooth stereo depth") { probe(true) }
