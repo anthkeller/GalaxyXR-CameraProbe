@@ -1,1 +1,75 @@
-Galaxy XR Camera Probe. Grant camera permission and run each test in foreground for 12 seconds. Samples are grayscale PGM. Retrieve report: adb shell run-as com.anthkeller.xrcameraprobe cat files/report.txt. Source not yet device tested.
+# GalaxyXR-CameraProbe
+
+Native Android XR camera and depth-sensor research toolkit for the Samsung Galaxy XR, with the long-term goal of enabling spatial capture, point-cloud generation and textured 3D reconstruction.
+
+## Project objective
+
+GalaxyXR-CameraProbe investigates which environmental cameras and depth streams are accessible to third-party applications through Android Camera2. It provides a reproducible way to enumerate sensors, inspect camera metadata, capture frames and export measurements for analysis. The project is intended to establish the acquisition and calibration pipeline needed for a native Galaxy XR 3D scanner, without relying on converted Meta Quest applications.
+
+## Development status
+
+| Capability | Status |
+| --- | --- |
+| Camera enumeration and metadata | Device tested |
+| Camera 0 and 2 YUV frame acquisition | Device tested |
+| Camera 0 environmental image export | Verified |
+| RGB conversion and PNG Gallery export | Implemented on v2-depth; pending validation |
+| Camera 3 DEPTH16 acquisition and visualization | Implemented on v2-depth; pending validation |
+| ZIP diagnostic export and captured-image preview | Implemented on v2-depth; pending validation |
+| RAW_DEPTH, full-resolution capture and continuous preview | Planned |
+| Camera calibration, OpenXR pose synchronization and 3D reconstruction | Planned |
+
+## Initial hardware observations
+
+Four camera IDs (0–3) were enumerated on the tested Galaxy XR. Cameras 0 and 2 delivered 640 × 480 YUV frames in individual tests; a Camera 0 grayscale image was successfully exported and decoded. Both advertise larger output sizes, including 3000 × 3000. Camera 1 remains to be characterized. Camera 3 advertises depth output, including DEPTH16 at 240 × 320, but valid physical distance measurements have not yet been confirmed.
+
+Camera IDs and capabilities may vary with firmware. The physical sensor roles, stereo relationship and calibration are not yet established. The tested device did not advertise concurrent operation of cameras 0 and 2.
+
+## Getting started
+
+1. Open the [GitHub Actions builds](https://github.com/anthkeller/GalaxyXR-CameraProbe/actions).
+2. Select a successful build for the desired branch and download the APK artifact.
+3. Extract and install the debug APK on the Galaxy XR.
+4. Grant camera permission and keep the application in the foreground during each test.
+5. Enumerate cameras and run individual camera tests. Tests automatically stop after approximately 12 seconds.
+
+The main branch preserves the initial device-tested grayscale probe. The [v2-depth branch](https://github.com/anthkeller/GalaxyXR-CameraProbe/tree/v2-depth) contains experimental depth capture, RGB conversion, PNG export and ZIP export.
+
+### Exporting V1 diagnostics
+
+From a computer with ADB, retrieve the report and list captured files:
+
+```sh
+adb shell run-as com.anthkeller.xrcameraprobe cat files/report.txt
+adb shell run-as com.anthkeller.xrcameraprobe ls -lh files
+```
+
+Export an individual PGM file using its actual filename:
+
+```sh
+adb exec-out run-as com.anthkeller.xrcameraprobe cat files/<filename>.pgm > capture.pgm
+```
+
+PGM preserves grayscale samples and may require a dedicated viewer or conversion to PNG. V2 adds an Export ZIP button and MediaStore PNG output for Gallery compatibility.
+
+## Technical approach
+
+- Native Android application written in Java using Camera2 and ImageReader.
+- Sensor enumeration, stream configuration and camera-characteristic logging.
+- Timestamped image samples and experimental packed DEPTH16 data export.
+- GitHub Actions builds debug APKs using Java 17, Gradle and Android SDK 35; Android Studio is not required to download and test builds.
+
+## Roadmap
+
+1. Validate depth sensor output, units, confidence values and repeatability.
+2. Characterize camera geometry, color streams, supported resolutions and synchronization.
+3. Acquire headset 6DoF poses and align them with camera and depth timestamps.
+4. Back-project calibrated depth measurements into 3D and accumulate registered point clouds.
+5. Generate textured meshes and export formats such as PLY, OBJ and GLB.
+6. Explore cross-device registration and fusion with other XR capture systems, including Meta Quest 3.
+
+## Limitations and privacy
+
+This is an experimental research project, not a production scanner. Advertised camera capabilities do not guarantee accessible or calibrated sensor data. Depth accuracy, camera synchronization and reconstruction quality remain unverified. Captures can contain private environmental imagery; review diagnostic archives before sharing them publicly.
+
+This independent project is not affiliated with Samsung, Google or Meta.
