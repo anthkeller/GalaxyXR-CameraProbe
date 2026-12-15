@@ -10,11 +10,21 @@ import androidx.xr.arcore.Depth
 import androidx.xr.arcore.RenderViewpoint
 import kotlinx.coroutines.*
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import android.content.Intent
+import android.net.Uri
+import java.util.zip.ZipOutputStream
+import java.util.zip.ZipEntry
 
 class SpatialActivity : ComponentActivity() {
  private lateinit var output: TextView
  private var session: Session? = null
  private var job: Job? = null
+ private var captureDir: File? = null
+ private var exporting = false
+ private var recording = false
+ private val picker = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.CreateDocument("application/zip")) { uri -> if(uri!=null) exportCapture(uri) }
  private val permissions = arrayOf("android.permission.SCENE_UNDERSTANDING_FINE","android.permission.HEAD_TRACKING")
  private fun log(s:String) { output.append(s+"\n"); File(filesDir,"spatial_report.txt").appendText(s+"\n") }
  override fun onCreate(savedInstanceState: Bundle?) {
@@ -25,13 +35,16 @@ class SpatialActivity : ComponentActivity() {
   button("Request spatial permissions") { requestPermissions(permissions, 71) }
   button("Test raw stereo depth") { probe(false) }
   button("Test smooth stereo depth") { probe(true) }
+  button("Record raw stereo depth") { probe(false,true) }
+  button("Record smooth stereo depth") { probe(true,true) }
+  button("Export spatial recording") { if(job?.isActive==true || exporting) log("Stop recording and wait before export") else if(captureDir==null) log("No spatial recording") else picker.launch("XRSpatial-"+System.currentTimeMillis()+".zip") }
   button("Stop spatial test") { job?.cancel() }
   button("Return to camera probe") { finish() }
   output=TextView(this); layout.addView(output)
   log("Jetpack XR spatial diagnostic; depth and viewpoint samples are not guaranteed synchronized")
  }
- private fun probe(smooth:Boolean) {
-  if(job?.isActive==true)return
+ private fun probe(smooth:Boolean, record:Boolean=false) {
+  if(job?.isActive==true || exporting)return
   if(permissions.any { checkSelfPermission(it)!=PackageManager.PERMISSION_GRANTED }) { requestPermissions(permissions,71); log("Grant permissions then retry"); return }
   job=lifecycleScope.launch {
    try {
@@ -46,19 +59,53 @@ class SpatialActivity : ComponentActivity() {
     if(result !is SessionConfigureSuccess)return@launch
     val left=Depth.left(s); val right=Depth.right(s)
     val lv=RenderViewpoint.left(s); val rv=RenderViewpoint.right(s)
-    repeat(20) {
-     delay(500)
+    val dir=if(record) File(filesDir,"spatial-"+System.currentTimeMillis()).apply { mkdirs(); captureDir=this; File(this,"format.txt").writeText("Depth: float32 little endian, confidence: uint8; buffer order as supplied by XR SDK. Pose/FOV sampled separately, not synchronized. Mode="+if(smooth) "smooth" else "raw") } else null
+    var frame=0
+    while(isActive && (record || frame<20)) {
+     delay(if(record) 100L else 500L)
+     val frameTime=SystemClock.elapsedRealtimeNanos()
      for((eye,depth,view) in listOf(Triple("left",left,lv),Triple("right",right,rv))) {
       val d=depth.state.value; val v=view.state.value
       val b=(if(smooth)d.smoothDepthMap else d.rawDepthMap)?.duplicate()
       val c=(if(smooth)d.smoothConfidenceMap else d.rawConfidenceMap)?.duplicate()
       var valid=0; var confident=0; var min=Float.POSITIVE_INFINITY; var max=0f
       if(b!=null) for(i in 0 until b.limit()) { val x=b.get(i); if(x.isFinite()&&x>0f){valid++;min=minOf(min,x);max=maxOf(max,x);if(c!=null&&i<c.limit()&&(c.get(i).toInt() and 255)>=128)confident++} }
-      log("t="+SystemClock.elapsedRealtimeNanos()+" eye="+eye+" size="+d.width+"x"+d.height+" valid="+valid+" confident="+confident+" min="+min+" max="+max+" pose="+v.pose+" fov="+v.fieldOfView)
+      val sampleTime=SystemClock.elapsedRealtimeNanos()
+      if(dir!=null && b!=null) {
+       val bytes=ByteBuffer.allocate(b.limit()*4).order(ByteOrder.LITTLE_ENDIAN)
+       for(i in 0 until b.limit()) bytes.putFloat(b.get(i))
+       val confidence=c?.let { src -> ByteArray(src.limit()) { i -> src.get(i) } }
+       val stem="frame_%06d_%s".format(frame,eye)
+       val meta="frameTimeNs=$frameTime\nsampleTimeNs=$sampleTime\neye=$eye\nwidth=${d.width}\nheight=${d.height}\npose=${v.pose}\nfov=${v.fieldOfView}\nvalid=$valid\n"
+       withContext(Dispatchers.IO + NonCancellable) { File(dir,stem+".f32").writeBytes(bytes.array()); if(confidence!=null) File(dir,stem+".u8").writeBytes(confidence); File(dir,stem+".txt").writeText(meta) }
+      }
+      if(!record || frame%10==0) log("t="+sampleTime+" eye="+eye+" size="+d.width+"x"+d.height+" valid="+valid+" confident="+confident+" min="+min+" max="+max+" pose="+v.pose+" fov="+v.fieldOfView)
      }
+     frame++
     }
     log("Spatial test complete")
-   } catch(e:CancellationException){throw e} catch(e:Throwable){log("Spatial error: "+e.stackTraceToString())}
+   } catch(e:CancellationException){log("Spatial recording stopped");throw e} catch(e:Throwable){log("Spatial error: "+e.stackTraceToString())}
+  }
+ }
+ private fun exportCapture(uri:Uri) {
+  val dir=captureDir ?: return
+  exporting=true
+  lifecycleScope.launch {
+   try {
+    log("Compressing spatial recording...")
+    val count=withContext(Dispatchers.IO) {
+     val tmp=File.createTempFile("spatial-", ".zip",cacheDir)
+     try {
+      val files=dir.listFiles()?.filter { it.isFile } ?: emptyList()
+      ZipOutputStream(tmp.outputStream().buffered()).use { z -> for(f in files) { z.putNextEntry(ZipEntry(f.name)); f.inputStream().use { it.copyTo(z) }; z.closeEntry() } }
+      java.util.zip.ZipFile(tmp).use { z -> check(z.size()==files.size); val buf=ByteArray(65536); val entries=z.entries(); while(entries.hasMoreElements()) { val e=entries.nextElement(); val crc=java.util.zip.CRC32(); z.getInputStream(e).use { input -> while(true){val n=input.read(buf);if(n<0)break;crc.update(buf,0,n)} }; check(crc.value==e.crc) } }
+      val out=contentResolver.openOutputStream(uri,"w") ?: error("Cannot open destination")
+      out.use { dest -> tmp.inputStream().use { it.copyTo(dest) } }
+      files.size
+     } finally { tmp.delete() }
+    }
+    log("Export successful: $count files")
+   } catch(e:Throwable){log("Export failed: "+e.message)} finally {exporting=false}
   }
  }
  override fun onPause(){job?.cancel();super.onPause()}
