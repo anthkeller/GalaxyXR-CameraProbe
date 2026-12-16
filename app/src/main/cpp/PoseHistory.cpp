@@ -13,12 +13,14 @@ const char* poseLookupSourceName(PoseLookupSource source) {
       return "runtime_locate";
     case PoseLookupSource::HistoryExact:
       return "history_exact";
-    case PoseLookupSource::HistorySlerpLerp:
-      return "history_slerp_lerp";
-    case PoseLookupSource::HistoryNearestClamped:
-      return "history_nearest_clamped";
+    case PoseLookupSource::HistoryInterpolated:
+      return "history_interpolated";
+    case PoseLookupSource::HistoryExtrapolatedClamped:
+      return "history_extrapolated_clamped";
     case PoseLookupSource::HistorySpanExceeded:
       return "history_span_exceeded";
+    case PoseLookupSource::InvalidPose:
+      return "invalid_pose";
     case PoseLookupSource::Unavailable:
     default:
       return "unavailable";
@@ -134,9 +136,11 @@ std::string formatPoseLookupDiagnostic(const PoseLookupResult& result) {
   std::ostringstream ss;
   ss << std::setprecision(6) << "source=" << poseLookupSourceName(result.source)
      << " valid=" << (result.valid ? 1 : 0) << " targetNs=" << result.targetTimeNs
-     << " xrResult=" << result.runtimeXrResult << " flags=" << result.locationFlags
-     << " bracketSpanNs=" << result.bracketSpanNs << " offsetBeforeNs=" << result.offsetBeforeNs
-     << " offsetAfterNs=" << result.offsetAfterNs << " nearestOffsetNs=" << result.nearestOffsetNs
+     << " resolvedNs=" << result.resolvedTimeNs << " lowerNs=" << result.lowerSampleTimeNs
+     << " upperNs=" << result.upperSampleTimeNs << " xrResult=" << result.runtimeXrResult
+     << " flags=" << result.locationFlags << " bracketSpanNs=" << result.bracketSpanNs
+     << " offsetBeforeNs=" << result.offsetBeforeNs << " offsetAfterNs=" << result.offsetAfterNs
+     << " nearestOffsetNs=" << result.nearestOffsetNs
      << " boundaryOffsetNs=" << result.signedBoundaryOffsetNs << " alpha=" << result.interpAlpha;
   return ss.str();
 }
@@ -177,7 +181,6 @@ bool PoseHistory::recordSample(const PoseSample& sample) {
     }
     if (normalized.xrTimeNs == prevTime) {
       stats_.nonMonotonicSamples++;
-      // Replace duplicate timestamp with latest observation.
       atLogical(count_ - 1) = normalized;
       return true;
     }
@@ -214,8 +217,20 @@ PoseLookupResult PoseHistory::lookupPose(int64_t targetTimeNs,
   PoseLookupResult out{};
   out.targetTimeNs = targetTimeNs;
 
+  // Never silently substitute the current headset pose when exposure timestamp
+  // is missing or non-positive.
+  if (targetTimeNs <= 0) {
+    out.valid = false;
+    out.source = PoseLookupSource::InvalidPose;
+    std::lock_guard<std::mutex> lock(mutex_);
+    stats_.lookupTotal++;
+    stats_.lookupInvalidPose++;
+    return out;
+  }
+
   // Stage 1: Attempt runtime historical xrLocateSpace outside mutex_.
-  if (runtimeLocate && targetTimeNs > 0) {
+  bool runtimeReturnedInvalidPose = false;
+  if (runtimeLocate) {
     out.runtimeAttempted = true;
     const RuntimeLocateResult rt = runtimeLocate(targetTimeNs);
     out.runtimeXrResult = rt.xrResult;
@@ -224,25 +239,30 @@ PoseLookupResult PoseHistory::lookupPose(int64_t targetTimeNs,
                                       ? (kPoseValidMask | kPoseTrackedMask)
                                       : kPoseValidMask;
     PoseQuat unitQ{};
-    if (rt.xrResult >= 0 && (rt.locationFlags & requiredMask) == requiredMask &&
-        std::isfinite(rt.pose.position.x) && std::isfinite(rt.pose.position.y) &&
-        std::isfinite(rt.pose.position.z) && normalizeQuat(rt.pose.orientation, unitQ)) {
-      out.valid = true;
-      out.source = PoseLookupSource::RuntimeLocate;
-      out.pose.position = rt.pose.position;
-      out.pose.orientation = unitQ;
-      out.resolvedTimeNs = targetTimeNs;
-      out.bracketSpanNs = 0;
-      out.offsetBeforeNs = 0;
-      out.offsetAfterNs = 0;
-      out.nearestOffsetNs = 0;
-      out.signedBoundaryOffsetNs = 0;
-      out.interpAlpha = -1.0;
+    if (rt.xrResult >= 0) {
+      if ((rt.locationFlags & requiredMask) == requiredMask &&
+          std::isfinite(rt.pose.position.x) && std::isfinite(rt.pose.position.y) &&
+          std::isfinite(rt.pose.position.z) && normalizeQuat(rt.pose.orientation, unitQ)) {
+        out.valid = true;
+        out.source = PoseLookupSource::RuntimeLocate;
+        out.pose.position = rt.pose.position;
+        out.pose.orientation = unitQ;
+        out.resolvedTimeNs = targetTimeNs;
+        out.lowerSampleTimeNs = targetTimeNs;
+        out.upperSampleTimeNs = targetTimeNs;
+        out.bracketSpanNs = 0;
+        out.offsetBeforeNs = 0;
+        out.offsetAfterNs = 0;
+        out.nearestOffsetNs = 0;
+        out.signedBoundaryOffsetNs = 0;
+        out.interpAlpha = -1.0;
 
-      std::lock_guard<std::mutex> lock(mutex_);
-      stats_.lookupTotal++;
-      stats_.lookupRuntimeHits++;
-      return out;
+        std::lock_guard<std::mutex> lock(mutex_);
+        stats_.lookupTotal++;
+        stats_.lookupRuntimeHits++;
+        return out;
+      }
+      runtimeReturnedInvalidPose = true;
     }
   }
 
@@ -251,10 +271,15 @@ PoseLookupResult PoseHistory::lookupPose(int64_t targetTimeNs,
   std::lock_guard<std::mutex> lock(mutex_);
   stats_.lookupTotal++;
 
-  if (count_ == 0 || targetTimeNs <= 0) {
+  if (count_ == 0) {
     out.valid = false;
-    out.source = PoseLookupSource::Unavailable;
-    stats_.lookupUnavailable++;
+    out.source =
+        runtimeReturnedInvalidPose ? PoseLookupSource::InvalidPose : PoseLookupSource::Unavailable;
+    if (out.source == PoseLookupSource::InvalidPose) {
+      stats_.lookupInvalidPose++;
+    } else {
+      stats_.lookupUnavailable++;
+    }
     return out;
   }
 
@@ -263,19 +288,20 @@ PoseLookupResult PoseHistory::lookupPose(int64_t targetTimeNs,
 
   if (targetTimeNs < oldest.xrTimeNs) {
     const int64_t diff = oldest.xrTimeNs - targetTimeNs;
+    out.upperSampleTimeNs = oldest.xrTimeNs;
     out.bracketSpanNs = -1;
     out.offsetBeforeNs = -1;
     out.offsetAfterNs = diff;
     out.nearestOffsetNs = diff;
     out.signedBoundaryOffsetNs = -diff;
     stats_.maxFallbackNearestOffsetNs = std::max(stats_.maxFallbackNearestOffsetNs, diff);
-    if (diff <= config_.maxBoundaryClampOffsetNs) {
+    if (config_.maxBoundaryClampOffsetNs > 0 && diff <= config_.maxBoundaryClampOffsetNs) {
       out.valid = true;
-      out.source = PoseLookupSource::HistoryNearestClamped;
+      out.source = PoseLookupSource::HistoryExtrapolatedClamped;
       out.pose = oldest.pose;
       out.resolvedTimeNs = oldest.xrTimeNs;
       out.locationFlags = oldest.locationFlags;
-      stats_.lookupHistoryNearestClamped++;
+      stats_.lookupHistoryExtrapolatedClamped++;
     } else {
       out.valid = false;
       out.source = PoseLookupSource::Unavailable;
@@ -286,19 +312,20 @@ PoseLookupResult PoseHistory::lookupPose(int64_t targetTimeNs,
 
   if (targetTimeNs > newest.xrTimeNs) {
     const int64_t diff = targetTimeNs - newest.xrTimeNs;
+    out.lowerSampleTimeNs = newest.xrTimeNs;
     out.bracketSpanNs = -1;
     out.offsetBeforeNs = diff;
     out.offsetAfterNs = -1;
     out.nearestOffsetNs = diff;
     out.signedBoundaryOffsetNs = diff;
     stats_.maxFallbackNearestOffsetNs = std::max(stats_.maxFallbackNearestOffsetNs, diff);
-    if (diff <= config_.maxBoundaryClampOffsetNs) {
+    if (config_.maxBoundaryClampOffsetNs > 0 && diff <= config_.maxBoundaryClampOffsetNs) {
       out.valid = true;
-      out.source = PoseLookupSource::HistoryNearestClamped;
+      out.source = PoseLookupSource::HistoryExtrapolatedClamped;
       out.pose = newest.pose;
       out.resolvedTimeNs = newest.xrTimeNs;
       out.locationFlags = newest.locationFlags;
-      stats_.lookupHistoryNearestClamped++;
+      stats_.lookupHistoryExtrapolatedClamped++;
     } else {
       out.valid = false;
       out.source = PoseLookupSource::Unavailable;
@@ -325,6 +352,8 @@ PoseLookupResult PoseHistory::lookupPose(int64_t targetTimeNs,
     out.source = PoseLookupSource::HistoryExact;
     out.pose = upper.pose;
     out.resolvedTimeNs = upper.xrTimeNs;
+    out.lowerSampleTimeNs = upper.xrTimeNs;
+    out.upperSampleTimeNs = upper.xrTimeNs;
     out.locationFlags = upper.locationFlags;
     out.bracketSpanNs = 0;
     out.offsetBeforeNs = 0;
@@ -336,8 +365,6 @@ PoseLookupResult PoseHistory::lookupPose(int64_t targetTimeNs,
     return out;
   }
 
-  // Strictly bracketed: lo > 0 because targetTimeNs >= oldest.xrTimeNs and
-  // upper.xrTimeNs > targetTimeNs.
   const PoseSample& lower = atLogical(lo - 1);
   const int64_t span = upper.xrTimeNs - lower.xrTimeNs;
   const int64_t dtBefore = targetTimeNs - lower.xrTimeNs;
@@ -346,6 +373,8 @@ PoseLookupResult PoseHistory::lookupPose(int64_t targetTimeNs,
   const double alpha =
       span > 0 ? static_cast<double>(dtBefore) / static_cast<double>(span) : 0.0;
 
+  out.lowerSampleTimeNs = lower.xrTimeNs;
+  out.upperSampleTimeNs = upper.xrTimeNs;
   out.bracketSpanNs = span;
   out.offsetBeforeNs = dtBefore;
   out.offsetAfterNs = dtAfter;
@@ -365,10 +394,10 @@ PoseLookupResult PoseHistory::lookupPose(int64_t targetTimeNs,
   }
 
   out.valid = true;
-  out.source = PoseLookupSource::HistorySlerpLerp;
+  out.source = PoseLookupSource::HistoryInterpolated;
   out.pose = interpolatePose(lower.pose, upper.pose, alpha);
   out.resolvedTimeNs = targetTimeNs;
-  stats_.lookupHistorySlerpLerp++;
+  stats_.lookupHistoryInterpolated++;
   return out;
 }
 

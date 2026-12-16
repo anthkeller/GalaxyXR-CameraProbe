@@ -9,13 +9,14 @@
 //   XrSpaceLocationFlags values verbatim.
 // - Stage 1 queries the OpenXR runtime directly via RuntimeLocateFn
 //   (wrapping xrLocateSpace(viewSpace, localSpace, targetTime, &loc)).
-//   Whether a given Android XR runtime retains historical poses back to a
-//   depth or RGB exposureTimestamp is runtime-dependent and unverified until
-//   device testing; failures or invalid flags automatically fall back to Stage 2.
 // - Stage 2 searches the strictly monotonic VIEW-in-LOCAL ring buffer and
 //   computes shortest-path quaternion SLERP + linear position LERP, explicitly
-//   reporting bracket span and signed/nearest timestamp offsets. Extrapolation
-//   is never performed silently.
+//   reporting bracket span, lower/upper sample timestamps, and offsets.
+// - Never silently substitutes the current headset pose for a missing or
+//   invalid historical exposure timestamp (targetTimeNs <= 0 returns InvalidPose).
+// - Boundary clamping (zero-order extrapolation) is DISABLED by default
+//   (maxBoundaryClampOffsetNs = 0); if explicitly enabled by config, clamped
+//   results are explicitly labeled HistoryExtrapolatedClamped.
 
 #include <cstdint>
 #include <functional>
@@ -67,12 +68,13 @@ struct RuntimeLocateResult {
 using RuntimeLocateFn = std::function<RuntimeLocateResult(int64_t targetTimeNs)>;
 
 enum class PoseLookupSource {
-  RuntimeLocate = 0,
-  HistoryExact = 1,
-  HistorySlerpLerp = 2,
-  HistoryNearestClamped = 3,
-  HistorySpanExceeded = 4,
-  Unavailable = 5,
+  RuntimeLocate = 0,               // Runtime historical xrLocateSpace resolved
+  HistoryExact = 1,                // Exact timestamp match in VIEW ring buffer
+  HistoryInterpolated = 2,         // Bracketed SLERP/LERP interpolation within maxBracketSpanNs
+  HistoryExtrapolatedClamped = 3,  // Boundary hold (only when maxBoundaryClampOffsetNs > 0)
+  HistorySpanExceeded = 4,         // Invalid: bracket span exceeded maxBracketSpanNs
+  InvalidPose = 5,                 // Invalid: missing/zero target timestamp or invalid pose flags
+  Unavailable = 6,                 // Unavailable: history empty or target outside history range
 };
 
 const char* poseLookupSourceName(PoseLookupSource source);
@@ -83,6 +85,8 @@ struct PoseLookupResult {
   Pose6D pose{};
   int64_t targetTimeNs = 0;
   int64_t resolvedTimeNs = 0;
+  int64_t lowerSampleTimeNs = 0;
+  int64_t upperSampleTimeNs = 0;
   int32_t runtimeXrResult = 0;
   bool runtimeAttempted = false;
   uint64_t locationFlags = 0;
@@ -91,7 +95,7 @@ struct PoseLookupResult {
   // - bracketSpanNs: (t1 - t0) for bracketed lookups; 0 for runtime/exact; -1 if unbracketed.
   // - offsetBeforeNs: (target - t0) when lower bracket exists; -1 otherwise.
   // - offsetAfterNs: (t1 - target) when upper bracket exists; -1 otherwise.
-  // - nearestOffsetNs: 0 for runtime/exact; min(|dt|) for bracketed or boundary; -1 if empty.
+  // - nearestOffsetNs: 0 for runtime/exact; min(|dt|) for bracketed or boundary; -1 if empty/invalid.
   // - signedBoundaryOffsetNs: <0 if target < oldest sample; >0 if target > newest; 0 otherwise.
   // - interpAlpha: interpolation parameter in [0, 1] for SLERP/LERP; -1.0 otherwise.
   int64_t bracketSpanNs = -1;
@@ -107,9 +111,9 @@ struct PoseHistoryConfig {
   size_t capacity = 8192;
   // Maximum allowed bracket span (t1 - t0) for SLERP/LERP fallback (default 50 ms).
   int64_t maxBracketSpanNs = 50LL * 1000LL * 1000LL;
-  // Maximum allowed offset to clamp to the oldest/newest boundary sample when
-  // targetTimeNs falls outside the ring buffer (default 5 ms; set 0 to disable clamping).
-  int64_t maxBoundaryClampOffsetNs = 5LL * 1000LL * 1000LL;
+  // Maximum allowed boundary clamp (zero-order extrapolation) offset.
+  // Default 0: never extrapolate outside the recorded pose history.
+  int64_t maxBoundaryClampOffsetNs = 0;
   // If true, Stage 1 runtime lookup requires both VALID and TRACKED bits;
   // otherwise VALID bits suffice (locationFlags are always logged verbatim).
   bool requireTrackedForRuntimeLocate = false;
@@ -130,9 +134,10 @@ struct PoseHistoryStats {
   uint64_t lookupTotal = 0;
   uint64_t lookupRuntimeHits = 0;
   uint64_t lookupHistoryExact = 0;
-  uint64_t lookupHistorySlerpLerp = 0;
-  uint64_t lookupHistoryNearestClamped = 0;
+  uint64_t lookupHistoryInterpolated = 0;
+  uint64_t lookupHistoryExtrapolatedClamped = 0;
   uint64_t lookupHistorySpanExceeded = 0;
+  uint64_t lookupInvalidPose = 0;
   uint64_t lookupUnavailable = 0;
   int64_t maxFallbackBracketSpanNs = 0;
   int64_t maxFallbackNearestOffsetNs = 0;
@@ -154,14 +159,12 @@ class PoseHistory {
   explicit PoseHistory(PoseHistoryConfig config = {});
 
   // Records a VIEW-in-LOCAL pose sample into the ring buffer if valid and monotonic.
-  // Returns true if stored in the ring buffer (invalid or strictly older samples
-  // are counted in stats without corrupting ordering).
   bool recordSample(const PoseSample& sample);
 
   // Looks up VIEW-in-LOCAL pose at targetTimeNs:
+  // 0) If targetTimeNs <= 0, immediately returns InvalidPose (never substitutes current pose).
   // 1) If runtimeLocate is provided, attempts historical runtime xrLocateSpace first.
   // 2) On failure or invalid flags, falls back to ring-buffer exact/SLERP+LERP lookup.
-  // Populates explicit bracket-span and offset fields on every call.
   PoseLookupResult lookupPose(int64_t targetTimeNs,
                               const RuntimeLocateFn& runtimeLocate = nullptr);
 
@@ -175,8 +178,8 @@ class PoseHistory {
   PoseHistoryConfig config_{};
   mutable std::mutex mutex_;
   std::vector<PoseSample> ring_;
-  size_t head_ = 0;   // Oldest logical element index in ring_
-  size_t count_ = 0;  // Number of valid elements currently in ring_
+  size_t head_ = 0;
+  size_t count_ = 0;
   PoseHistoryStats stats_{};
 };
 
