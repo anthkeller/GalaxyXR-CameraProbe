@@ -18,7 +18,6 @@ bool queryFreeDiskBytesStatvfs(const std::string& dir, uint64_t& outFreeBytes) {
   const uint64_t blockSize =
       st.f_frsize != 0 ? static_cast<uint64_t>(st.f_frsize) : static_cast<uint64_t>(st.f_bsize);
   const uint64_t availBlocks = static_cast<uint64_t>(st.f_bavail);
-  // Guard against uint64 overflow on exotic filesystems.
   if (blockSize != 0 && availBlocks > UINT64_MAX / blockSize) {
     outFreeBytes = UINT64_MAX;
   } else {
@@ -38,16 +37,28 @@ bool AsyncDatasetWriter::isSafeRelativePath(const std::string& rel) {
   return true;
 }
 
-size_t AsyncDatasetWriter::computeJobBytes(const std::vector<BinaryFilePayload>& files,
+size_t AsyncDatasetWriter::computeRamBytes(const std::vector<BinaryFilePayload>& files,
                                            const std::vector<CsvRowPayload>& csvRows) {
   size_t total = 0;
   for (const auto& f : files) {
     total += f.data.size() + f.relativePath.size();
   }
   for (const auto& r : csvRows) {
-    total += r.line.size() + 1;
+    total += r.line.size() + (r.appendDiskWriteSteadyNs ? 24 : 1);
   }
   return std::max<size_t>(total, 1);
+}
+
+size_t AsyncDatasetWriter::computeDiskBytes(const std::vector<BinaryFilePayload>& files,
+                                            const std::vector<CsvRowPayload>& csvRows) {
+  size_t total = 0;
+  for (const auto& f : files) {
+    total += f.data.size();
+  }
+  for (const auto& r : csvRows) {
+    total += r.line.size() + (r.appendDiskWriteSteadyNs ? 24 : 1);
+  }
+  return total;
 }
 
 bool AsyncDatasetWriter::start(AsyncDatasetWriterConfig config) {
@@ -69,9 +80,13 @@ bool AsyncDatasetWriter::start(AsyncDatasetWriterConfig config) {
     csvStreams_.clear();
     nextStreamId_ = 1;
   }
-  queuedBytes_ = 0;
-  inFlightBytes_ = 0;
+  queuedRamBytes_ = 0;
+  inFlightRamBytes_ = 0;
+  queuedDiskBytes_ = 0;
+  inFlightDiskBytes_ = 0;
+  writtenSincePollBytes_ = 0;
   stats_ = AsyncDatasetWriterStats{};
+  stats_.maxQueueBytes = config_.maxQueueBytes;
   stopRequested_ = false;
   accepting_ = true;
   diskFloorTripped_.store(false, std::memory_order_release);
@@ -160,10 +175,11 @@ EnqueueStatus AsyncDatasetWriter::enqueueBinaryFile(std::string relativePath,
   return enqueueAtomicGroup(std::move(files), {});
 }
 
-EnqueueStatus AsyncDatasetWriter::enqueueCsvRow(uint32_t streamId, std::string line) {
+EnqueueStatus AsyncDatasetWriter::enqueueCsvRow(uint32_t streamId, std::string line,
+                                                bool appendDiskWriteSteadyNs) {
   if (streamId == 0) return EnqueueStatus::InvalidInput;
   std::vector<CsvRowPayload> rows;
-  rows.push_back(CsvRowPayload{streamId, std::move(line)});
+  rows.push_back(CsvRowPayload{streamId, std::move(line), appendDiskWriteSteadyNs});
   return enqueueAtomicGroup({}, std::move(rows));
 }
 
@@ -183,7 +199,8 @@ EnqueueStatus AsyncDatasetWriter::enqueueAtomicGroup(std::vector<BinaryFilePaylo
     }
   }
 
-  const size_t jobBytes = computeJobBytes(files, csvRows);
+  const size_t ramBytes = computeRamBytes(files, csvRows);
+  const size_t diskBytes = computeDiskBytes(files, csvRows);
   const bool hasBinaryFiles = !files.empty();
 
   std::lock_guard<std::mutex> lock(mutex_);
@@ -191,36 +208,50 @@ EnqueueStatus AsyncDatasetWriter::enqueueAtomicGroup(std::vector<BinaryFilePaylo
     return EnqueueStatus::DroppedClosed;
   }
 
-  // Once the 1.5 GiB disk floor is tripped, reject binary groups immediately
-  // without blocking or filling the RAM queue. Standalone CSV rows (e.g.
-  // pose diagnostics) are still allowed if they fit in RAM, whereas paired
-  // binary+CSV groups are dropped together to keep CSV/disk consistent.
-  if (hasBinaryFiles && diskFloorTripped_.load(std::memory_order_acquire)) {
-    stats_.droppedDiskFloorJobs++;
-    stats_.droppedDiskFloorFiles += files.size();
-    stats_.droppedDiskFloorBytes += jobBytes;
-    return EnqueueStatus::DroppedDiskFloor;
+  // Enforce the free-disk floor while explicitly accounting for ALL queued,
+  // in-flight, and recently written (since last statvfs poll) bytes.
+  if (hasBinaryFiles) {
+    const uint64_t reservedUnwritten =
+        static_cast<uint64_t>(queuedDiskBytes_) + static_cast<uint64_t>(inFlightDiskBytes_) +
+        writtenSincePollBytes_ + static_cast<uint64_t>(diskBytes);
+    const bool alreadyTripped = diskFloorTripped_.load(std::memory_order_acquire);
+    const bool projectedBreach =
+        stats_.lastFreeDiskBytes < config_.minFreeDiskBytes ||
+        (stats_.lastFreeDiskBytes - config_.minFreeDiskBytes) < reservedUnwritten;
+    if (alreadyTripped || projectedBreach) {
+      stats_.diskFloorTripped = true;
+      diskFloorTripped_.store(true, std::memory_order_release);
+      stats_.droppedDiskFloorJobs++;
+      stats_.droppedDiskFloorFiles += files.size();
+      stats_.droppedDiskFloorBytes += ramBytes;
+      return EnqueueStatus::DroppedDiskFloor;
+    }
   }
 
-  const size_t activeRam = queuedBytes_ + inFlightBytes_;
-  if (activeRam + jobBytes > config_.maxQueueBytes) {
+  // Explicit queue-overflow policy: drop-newest atomic group without blocking.
+  const size_t activeRam = queuedRamBytes_ + inFlightRamBytes_;
+  if (activeRam + ramBytes > config_.maxQueueBytes) {
     stats_.droppedRamCapJobs++;
     stats_.droppedRamCapFiles += files.size();
-    stats_.droppedRamCapBytes += jobBytes;
+    stats_.droppedRamCapBytes += ramBytes;
     return EnqueueStatus::DroppedRamCap;
   }
 
   Job job;
   job.files = std::move(files);
   job.csvRows = std::move(csvRows);
-  job.accountedBytes = jobBytes;
+  job.accountedRamBytes = ramBytes;
+  job.accountedDiskBytes = diskBytes;
 
-  queuedBytes_ += jobBytes;
-  stats_.currentRamBytes = queuedBytes_ + inFlightBytes_;
+  queuedRamBytes_ += ramBytes;
+  queuedDiskBytes_ += diskBytes;
+  stats_.currentRamBytes = queuedRamBytes_ + inFlightRamBytes_;
+  stats_.pendingDiskBytes = queuedDiskBytes_ + inFlightDiskBytes_;
   stats_.peakRamBytes = std::max(stats_.peakRamBytes, stats_.currentRamBytes);
+  if (hasBinaryFiles) stats_.enqueuedGroups++;
   stats_.enqueuedFiles += job.files.size();
   stats_.enqueuedCsvRows += job.csvRows.size();
-  stats_.enqueuedBytes += jobBytes;
+  stats_.enqueuedBytes += ramBytes;
 
   queue_.push_back(std::move(job));
   cv_.notify_one();
@@ -246,7 +277,8 @@ void AsyncDatasetWriter::stop() {
 AsyncDatasetWriterStats AsyncDatasetWriter::stats() const {
   std::lock_guard<std::mutex> lock(mutex_);
   AsyncDatasetWriterStats copy = stats_;
-  copy.currentRamBytes = queuedBytes_ + inFlightBytes_;
+  copy.currentRamBytes = queuedRamBytes_ + inFlightRamBytes_;
+  copy.pendingDiskBytes = queuedDiskBytes_ + inFlightDiskBytes_;
   copy.diskFloorTripped = diskFloorTripped_.load(std::memory_order_acquire);
   return copy;
 }
@@ -260,8 +292,6 @@ bool AsyncDatasetWriter::checkDiskFloorWorker(size_t upcomingWriteBytes, bool fo
   const auto elapsedMs =
       std::chrono::duration_cast<std::chrono::milliseconds>(now - lastDiskCheck_).count();
 
-  // Re-query statvfs when the interval elapsed, enough bytes were written,
-  // or our cached margin is within 32 MiB of the floor.
   constexpr uint64_t kCloseMarginBytes = 32ULL * 1024ULL * 1024ULL;
   const bool nearMargin =
       cachedFreeDiskBytes_ <= config_.minFreeDiskBytes + kCloseMarginBytes + upcomingWriteBytes;
@@ -282,11 +312,22 @@ bool AsyncDatasetWriter::checkDiskFloorWorker(size_t upcomingWriteBytes, bool fo
     }
     cachedFreeDiskBytes_ = freeBytes;
     stats_.lastFreeDiskBytes = freeBytes;
+    writtenSincePollBytes_ = 0;
     if (freeBytes < config_.minFreeDiskBytes ||
         freeBytes - config_.minFreeDiskBytes < upcomingWriteBytes) {
       stats_.diskFloorTripped = true;
       diskFloorTripped_.store(true, std::memory_order_release);
       return false;
+    }
+  } else {
+    // Even between statvfs polls, check cached free bytes minus written bytes.
+    const uint64_t projectedFree =
+        cachedFreeDiskBytes_ > bytesWrittenSinceDiskCheck_
+            ? (cachedFreeDiskBytes_ - bytesWrittenSinceDiskCheck_)
+            : 0;
+    if (projectedFree < config_.minFreeDiskBytes ||
+        projectedFree - config_.minFreeDiskBytes < upcomingWriteBytes) {
+      return checkDiskFloorWorker(upcomingWriteBytes, true);
     }
   }
   return true;
@@ -329,7 +370,7 @@ bool AsyncDatasetWriter::writeAtomicBinaryFile(const BinaryFilePayload& item,
   return true;
 }
 
-bool AsyncDatasetWriter::appendCsvRowWorker(const CsvRowPayload& row) {
+bool AsyncDatasetWriter::appendCsvRowWorker(const CsvRowPayload& row, int64_t diskWriteSteadyNs) {
   uint64_t flushedBytes = 0;
   uint64_t flushedErrors = 0;
   bool ok = false;
@@ -342,9 +383,15 @@ bool AsyncDatasetWriter::appendCsvRowWorker(const CsvRowPayload& row) {
           break;
         }
         stream.pendingBuffer.append(row.line);
-        if (row.line.empty() || row.line.back() != '\n') {
-          stream.pendingBuffer.push_back('\n');
+        if (!stream.pendingBuffer.empty() && stream.pendingBuffer.back() == '\n') {
+          stream.pendingBuffer.pop_back();
         }
+        if (row.appendDiskWriteSteadyNs) {
+          stream.pendingBuffer.push_back(',');
+          stream.pendingBuffer.append(std::to_string(diskWriteSteadyNs));
+        }
+        stream.pendingBuffer.push_back('\n');
+
         const auto now = std::chrono::steady_clock::now();
         const auto elapsedMs =
             std::chrono::duration_cast<std::chrono::milliseconds>(now - stream.lastFlush).count();
@@ -420,8 +467,6 @@ void AsyncDatasetWriter::closeAndRenameCsvStreams() {
       stream.handle = nullptr;
       if (!closeOk || stream.openFailed) {
         flushedErrors++;
-        // Keep the .tmp file on disk for post-mortem diagnostics instead of
-        // deleting potentially valid earlier rows, and do not promote it as final.
         continue;
       }
       if (std::rename(stream.tmpPath.c_str(), stream.finalPath.c_str()) != 0) {
@@ -448,9 +493,12 @@ void AsyncDatasetWriter::workerLoop() {
       if (!queue_.empty()) {
         job = std::move(queue_.front());
         queue_.pop_front();
-        queuedBytes_ -= job.accountedBytes;
-        inFlightBytes_ += job.accountedBytes;
-        stats_.currentRamBytes = queuedBytes_ + inFlightBytes_;
+        queuedRamBytes_ -= job.accountedRamBytes;
+        inFlightRamBytes_ += job.accountedRamBytes;
+        queuedDiskBytes_ -= job.accountedDiskBytes;
+        inFlightDiskBytes_ += job.accountedDiskBytes;
+        stats_.currentRamBytes = queuedRamBytes_ + inFlightRamBytes_;
+        stats_.pendingDiskBytes = queuedDiskBytes_ + inFlightDiskBytes_;
         hasJob = true;
       } else if (stopRequested_) {
         break;
@@ -465,13 +513,10 @@ void AsyncDatasetWriter::workerLoop() {
     bool allFilesSucceeded = true;
     bool droppedForDiskFloor = false;
     uint64_t groupBytesWritten = 0;
+    const bool hasBinaryFiles = !job.files.empty();
 
-    if (!job.files.empty()) {
-      size_t totalBinaryBytes = 0;
-      for (const auto& f : job.files) {
-        totalBinaryBytes += f.data.size();
-      }
-      if (!checkDiskFloorWorker(totalBinaryBytes, false)) {
+    if (hasBinaryFiles) {
+      if (!checkDiskFloorWorker(job.accountedDiskBytes, false)) {
         droppedForDiskFloor = true;
         allFilesSucceeded = false;
       } else {
@@ -495,19 +540,24 @@ void AsyncDatasetWriter::workerLoop() {
       }
     }
 
+    // Stamp disk_write_steady_ns strictly AFTER all binary files in the group
+    // have been written and atomically renamed, and publish metadata only on success.
     uint64_t rowsWritten = 0;
-    if (allFilesSucceeded) {
+    if (allFilesSucceeded && !job.csvRows.empty()) {
+      const int64_t diskWriteSteadyNs =
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::steady_clock::now().time_since_epoch())
+              .count();
       for (const auto& row : job.csvRows) {
-        if (appendCsvRowWorker(row)) {
+        if (appendCsvRowWorker(row, diskWriteSteadyNs)) {
           rowsWritten++;
         }
       }
     }
 
-    // Release buffers before decrementing inFlightBytes_ so RAM accounting
-    // accurately reflects allocated memory.
     const size_t fileCount = job.files.size();
-    const size_t accounted = job.accountedBytes;
+    const size_t accountedRam = job.accountedRamBytes;
+    const size_t accountedDisk = job.accountedDiskBytes;
     job.files.clear();
     job.files.shrink_to_fit();
     job.csvRows.clear();
@@ -515,17 +565,21 @@ void AsyncDatasetWriter::workerLoop() {
 
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      inFlightBytes_ -= accounted;
-      stats_.currentRamBytes = queuedBytes_ + inFlightBytes_;
+      inFlightRamBytes_ -= accountedRam;
+      inFlightDiskBytes_ -= accountedDisk;
+      stats_.currentRamBytes = queuedRamBytes_ + inFlightRamBytes_;
+      stats_.pendingDiskBytes = queuedDiskBytes_ + inFlightDiskBytes_;
       if (droppedForDiskFloor) {
         stats_.droppedDiskFloorJobs++;
         stats_.droppedDiskFloorFiles += fileCount;
-        stats_.droppedDiskFloorBytes += accounted;
+        stats_.droppedDiskFloorBytes += accountedRam;
       } else if (!allFilesSucceeded) {
         stats_.ioErrors++;
       } else {
+        if (hasBinaryFiles) stats_.writtenGroups++;
         stats_.writtenFiles += fileCount;
         stats_.writtenBytes += groupBytesWritten;
+        writtenSincePollBytes_ += groupBytesWritten;
         stats_.writtenCsvRows += rowsWritten;
       }
     }

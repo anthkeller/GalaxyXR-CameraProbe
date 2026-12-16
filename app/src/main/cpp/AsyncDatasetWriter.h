@@ -3,15 +3,18 @@
 // binary depth buffer and CSV stream recording.
 //
 // Guarantees & design constraints:
-// - Strict RAM queue + in-flight byte cap (default 128 MiB). Producers never
-//   block on disk I/O; items exceeding the RAM budget are dropped immediately
-//   and counted.
-// - Free-disk floor enforced via POSIX statvfs() (default 1.5 GiB). Once free
-//   space falls below the floor, further binary writes are halted immediately
-//   and remaining queued binary batches are dropped while preserving already
-//   committed files and flushing CSV metadata cleanly.
+// - Strict RAM queue + in-flight byte cap (default 128 MiB).
+// - Explicit queue-overflow policy: drop-newest atomic stereo pair (non-blocking).
+//   Producers never block on disk I/O; items exceeding the RAM budget are dropped
+//   immediately and counted without splitting stereo pairs.
+// - Free-disk floor enforced via POSIX statvfs() (default 1.5 GiB), explicitly
+//   accounting for ALL queued and in-flight unwritten bytes before admitting new
+//   jobs as well as before writing each binary group on the worker thread.
 // - Atomic commits: binary files and CSV streams are written to "<name>.tmp"
 //   and promoted to "<name>" via std::rename() upon completion.
+// - Post-write metadata publishing: CSV rows paired with an atomic binary group
+//   are formatted with disk_write_steady_ns and appended ONLY after all sibling
+//   binary files have been successfully written and atomically renamed.
 // - Tradeoff / assumption: per-file fsync() is disabled by default so 10 FPS
 //   stereo capture (~40 files/s, ~10 MiB/s) does not stall on mobile flash
 //   storage. Atomic rename prevents half-written final filenames on normal I/O
@@ -30,8 +33,8 @@
 
 namespace xrprobe {
 
-constexpr size_t kDefaultMaxQueueBytes = 128ULL * 1024ULL * 1024ULL;          // 128 MiB
-constexpr uint64_t kDefaultMinFreeDiskBytes = 1536ULL * 1024ULL * 1024ULL;    // 1.5 GiB
+constexpr size_t kDefaultMaxQueueBytes = 128ULL * 1024ULL * 1024ULL;        // 128 MiB
+constexpr uint64_t kDefaultMinFreeDiskBytes = 1536ULL * 1024ULL * 1024ULL;  // 1.5 GiB
 
 enum class EnqueueStatus {
   Enqueued = 0,
@@ -49,6 +52,9 @@ struct BinaryFilePayload {
 struct CsvRowPayload {
   uint32_t streamId = 0;
   std::string line;  // Trailing '\n' is appended automatically if absent.
+  // If true, ",<disk_write_steady_ns>" is appended on the worker thread right
+  // after associated binary files have been atomically committed to disk.
+  bool appendDiskWriteSteadyNs = false;
 };
 
 struct AsyncDatasetWriterConfig {
@@ -65,6 +71,8 @@ struct AsyncDatasetWriterConfig {
 };
 
 struct AsyncDatasetWriterStats {
+  uint64_t enqueuedGroups = 0;
+  uint64_t writtenGroups = 0;
   uint64_t enqueuedFiles = 0;
   uint64_t writtenFiles = 0;
   uint64_t enqueuedCsvRows = 0;
@@ -80,10 +88,17 @@ struct AsyncDatasetWriterStats {
   uint64_t ioErrors = 0;
   size_t peakRamBytes = 0;
   size_t currentRamBytes = 0;
+  size_t pendingDiskBytes = 0;
+  size_t maxQueueBytes = kDefaultMaxQueueBytes;
   bool diskFloorTripped = false;
   bool statvfsError = false;
   uint64_t initialFreeDiskBytes = 0;
   uint64_t lastFreeDiskBytes = 0;
+
+  double peakQueueUtilizationPct() const {
+    if (maxQueueBytes == 0) return 0.0;
+    return 100.0 * static_cast<double>(peakRamBytes) / static_cast<double>(maxQueueBytes);
+  }
 };
 
 // Queries available unprivileged free disk space for `dir` via POSIX statvfs().
@@ -99,9 +114,6 @@ class AsyncDatasetWriter {
 
   // Starts the background writer thread and performs an initial statvfs check.
   // Returns false if outputDir is empty or already running.
-  // Note: If free disk space is already below minFreeDiskBytes, start() still
-  // initializes the writer in disk-floor-tripped mode so callers can inspect
-  // stats and safely drop binary writes without throwing.
   bool start(AsyncDatasetWriterConfig config);
 
   // Registers a CSV stream that writes to "<outputDir>/<relativePath>.tmp"
@@ -113,13 +125,14 @@ class AsyncDatasetWriter {
   EnqueueStatus enqueueBinaryFile(std::string relativePath, std::vector<uint8_t> data);
 
   // Non-blocking CSV row enqueue.
-  EnqueueStatus enqueueCsvRow(uint32_t streamId, std::string line);
+  EnqueueStatus enqueueCsvRow(uint32_t streamId, std::string line,
+                              bool appendDiskWriteSteadyNs = false);
 
   // Non-blocking all-or-nothing enqueue of a related group of binary files and
   // CSV rows (e.g. a complete stereo depth pair + its per-eye metadata rows).
-  // Either the entire group fits within maxQueueBytes and is enqueued, or none
-  // of it is enqueued. On the worker thread, paired CSV rows are emitted only
-  // if all binary files in the group are written cleanly.
+  // Enforces both maxQueueBytes and minFreeDiskBytes (explicitly accounting for
+  // all queued + in-flight unwritten bytes). On the worker thread, paired CSV
+  // rows are emitted ONLY after all sibling binary files succeed.
   EnqueueStatus enqueueAtomicGroup(std::vector<BinaryFilePayload> files,
                                    std::vector<CsvRowPayload> csvRows);
 
@@ -136,7 +149,8 @@ class AsyncDatasetWriter {
   struct Job {
     std::vector<BinaryFilePayload> files;
     std::vector<CsvRowPayload> csvRows;
-    size_t accountedBytes = 0;
+    size_t accountedRamBytes = 0;
+    size_t accountedDiskBytes = 0;
   };
 
   struct CsvStream {
@@ -150,12 +164,14 @@ class AsyncDatasetWriter {
   };
 
   static bool isSafeRelativePath(const std::string& rel);
-  static size_t computeJobBytes(const std::vector<BinaryFilePayload>& files,
+  static size_t computeRamBytes(const std::vector<BinaryFilePayload>& files,
                                 const std::vector<CsvRowPayload>& csvRows);
+  static size_t computeDiskBytes(const std::vector<BinaryFilePayload>& files,
+                                 const std::vector<CsvRowPayload>& csvRows);
 
   bool checkDiskFloorWorker(size_t upcomingWriteBytes, bool forceCheck);
   bool writeAtomicBinaryFile(const BinaryFilePayload& item, uint64_t& outBytesWritten);
-  bool appendCsvRowWorker(const CsvRowPayload& row);
+  bool appendCsvRowWorker(const CsvRowPayload& row, int64_t diskWriteSteadyNs);
   void flushCsvStreamLocked(CsvStream& stream, bool forceFlush, uint64_t& outBytes,
                             uint64_t& outErrors);
   void flushAllCsvStreams(bool forceFlush);
@@ -175,8 +191,11 @@ class AsyncDatasetWriter {
   std::atomic<bool> running_{false};
   std::atomic<bool> diskFloorTripped_{false};
 
-  size_t queuedBytes_ = 0;
-  size_t inFlightBytes_ = 0;
+  size_t queuedRamBytes_ = 0;
+  size_t inFlightRamBytes_ = 0;
+  size_t queuedDiskBytes_ = 0;
+  size_t inFlightDiskBytes_ = 0;
+  uint64_t writtenSincePollBytes_ = 0;
   AsyncDatasetWriterStats stats_{};
 
   // Worker-only disk check throttling state
