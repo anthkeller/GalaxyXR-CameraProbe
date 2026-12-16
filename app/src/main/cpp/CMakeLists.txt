@@ -8,6 +8,7 @@ find_package(OpenXR REQUIRED CONFIG)
 add_library(xrscene_mesh SHARED
   scene_mesh.cpp
   AsyncDatasetWriter.cpp
+  PoseHistory.cpp
 )
 target_compile_features(xrscene_mesh PRIVATE cxx_std_17)
 target_compile_options(xrscene_mesh PRIVATE -O2)

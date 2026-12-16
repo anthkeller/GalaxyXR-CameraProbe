@@ -25,6 +25,8 @@ jobs:
           /tmp/test_room_mesh
           g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread -Iapp/src/main/cpp app/src/main/cpp/AsyncDatasetWriter.cpp tools/test_async_dataset_writer.cpp -o /tmp/test_async_dataset_writer
           /tmp/test_async_dataset_writer
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread -Iapp/src/main/cpp app/src/main/cpp/PoseHistory.cpp tools/test_pose_history.cpp -o /tmp/test_pose_history
+          /tmp/test_pose_history
       - run: gradle assembleDebug --stacktrace
       - uses: actions/upload-artifact@v4
         with:
