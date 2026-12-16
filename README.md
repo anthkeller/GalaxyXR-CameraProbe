@@ -1,5 +1,35 @@
 # GalaxyXR-CameraProbe
 
+## V5.1 P0: Raw stereo depth recording, 90+ Hz pose history, and async dataset writer (pre-RGB)
+
+Branch `v5.1-gemini-dev` (PR target: `v5.1-sensor-fusion`) extends the V4.9 `xrscene_mesh` C++ engine with a dedicated raw stereo depth recording mode designed for offline sensor fusion, while keeping all V4.9 live reconstruction modes, dependencies, and JNI entry points intact as fallbacks.
+
+### New components
+- **`AsyncDatasetWriter` (`app/src/main/cpp/AsyncDatasetWriter.h/.cpp`)**: Non-blocking background dataset writer with a strict **128 MiB** RAM queue + in-flight cap, **1.5 GiB** POSIX `statvfs()` free-disk floor, atomic `.tmp` -> `rename()` commits for binary files and CSV streams, periodic non-blocking CSV flushing, and all-or-nothing atomic stereo pair + CSV row group enqueueing.
+- **`PoseHistory` (`app/src/main/cpp/PoseHistory.h/.cpp`)**: Thread-safe bounded ring buffer (8,192 samples ≈ 91 s at 90 Hz) recording 90+ Hz `VIEW`-in-`LOCAL` OpenXR poses. Historical pose queries first attempt runtime `xrLocateSpace(viewSpace, localSpace, targetTime)` and automatically fall back to shortest-path quaternion SLERP + linear position LERP with explicit `bracket_span_ns`, `offset_before_ns`, `offset_after_ns`, `nearest_offset_ns`, and `boundary_offset_ns` diagnostics.
+- **Dedicated raw stereo depth recording mode (`scene_mesh.cpp`)**:
+  - Configurable acquisition interval targeting **10 FPS (100 ms)** with drift-compensated scheduling (retrying on the next 90 Hz frame if `XR_ERROR_DEPTH_NOT_AVAILABLE_ANDROID` or duplicate exposure occurs).
+  - Removes the V4.9 30/48/64 keyframe pair cap and 32/64/80 MiB raw byte cap; recording length is bounded only by duration, user cancellation, the 128 MiB RAM queue cap, and the 1.5 GiB free-disk floor.
+  - Exports **unfiltered** `float32` raw depth (`depth_frame_XXXXXX_(left|right)_raw.f32`) and `uint8` raw confidence (`depth_frame_XXXXXX_(left|right)_raw.u8`) verbatim per eye alongside `raw_depth_frames.csv` (independent per-eye depth pose, FOV, exposure/predicted timestamps, and `PoseHistory` `VIEW`-in-`LOCAL` lookup diagnostics), `poses_view.csv` (90+ Hz trajectory), and `report.txt`.
+- **Backward-compatible JNI & fallback (`MeshActivity.java`, `MainActivity.java`)**:
+  - Preserves V4.9 `scanNative(String, int, boolean)` and `cancelNative()` unchanged as the default fallback path.
+  - Adds `recordRawDepthNative(String, int, int)` and `getRecordingStatusNative()`, routed via `MeshActivity` intent extra `mode=raw_depth` and exposed as **V5.1 Raw stereo depth 10 FPS (60 sec / 30 sec)** buttons in `MainActivity.java` with ZIP export support.
+
+### Assumptions, API limitations, and unverified behavior
+- **`MeshActivity.java` vs `MeshActivity.kt`**: On `v5.1-gemini-dev`, the activity is implemented in Java (`MeshActivity.java`), not Kotlin. It was extended in place to preserve exact JNI signatures and minimize churn.
+- **Single stereo `exposureTimestamp`**: `XR_ANDROID_depth_texture` revision 1 exposes a single `exposureTimestamp` per stereo acquisition (`XrDepthAcquireResultANDROID`), whereas `views[0]` and `views[1]` provide independent per-eye poses and FOVs. The shared exposure timestamp is logged explicitly on both eye rows.
+- **Standalone `XR_ANDROID_depth_texture` without `XR_ANDROID_scene_meshing`**: Raw depth mode intentionally omits `XR_ANDROID_scene_meshing` to avoid 2-second submesh extraction stalls in the 90+ Hz frame loop. V4.6–V4.9 only tested `XR_ANDROID_depth_texture` alongside scene meshing on Galaxy XR; standalone activation remains to be verified on device.
+- **Raw swapchain flag fallback**: Swapchain creation tries `RAW | RAW_CONFIDENCE` first, then `RAW | RAW_CONFIDENCE | SMOOTH | SMOOTH_CONFIDENCE` (verified working in V4.6–V4.9), then `RAW`, and only falls back to smooth streams (`depth_stream=smooth_fallback`) with an explicit warning if the runtime rejects raw depth flags.
+- **Runtime historical `xrLocateSpace` retention**: Whether Galaxy XR's OpenXR runtime retains pose history back to `exposureTimestamp` is unverified; any failure or invalid location flags automatically fall back to `PoseHistory` SLERP/LERP (bounded to 50 ms bracket span, 5 ms boundary clamp; no silent extrapolation) and are logged explicitly.
+- **Atomic `.tmp` durability tradeoff**: `AsyncDatasetWriter` flushes and renames `.tmp` files atomically without calling per-file `fsync()` so ~40 files/s (~10 MiB/s) does not stall flash I/O; normal I/O errors never leave partial final files, but abrupt power loss before OS writeback is not guaranteed durable.
+- **Device execution status**: Host-side C++ unit tests (`test_async_dataset_writer`, `test_pose_history`, `test_tsdf`, `test_room_mesh`) and APK build are verified; on-headset Galaxy XR execution (actual 90+ Hz pose cadence, 10 FPS raw depth rate, and runtime `xrLocateSpace` historical hit rate) remains pending hardware testing.
+
+Host tests:
+```sh
+g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread -Iapp/src/main/cpp app/src/main/cpp/AsyncDatasetWriter.cpp tools/test_async_dataset_writer.cpp -o /tmp/test_async_dataset_writer && /tmp/test_async_dataset_writer
+g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread -Iapp/src/main/cpp app/src/main/cpp/PoseHistory.cpp tools/test_pose_history.cpp -o /tmp/test_pose_history && /tmp/test_pose_history
+```
+
 ## V4.9: extended scanning and combined surface exports
 
 Start **V4.9 Room scan (60 sec)** for a balanced room capture. **Extended scan (90 sec)** is intended for additional angles or larger spaces; **Quick scan (30 sec)** keeps the previous duration available. Stay seated and look around slowly with passthrough visible, keep the app in focus, and wait for reconstruction to finish. Export the native mesh ZIP only if you choose to share the room geometry.

@@ -4,8 +4,20 @@ public class MainActivity extends Activity {
  CameraManager manager; final java.util.concurrent.ExecutorService exporter=java.util.concurrent.Executors.newSingleThreadExecutor(); volatile boolean exporting; boolean diagnosticsOnly=true; TextView exportStatus; android.hardware.SensorManager sensors; android.hardware.SensorEventListener poseListener; java.io.BufferedWriter poseOut; volatile File sessionDir; final Object poseLock=new Object(); Handler h=new Handler(Looper.getMainLooper()); TextView output; ImageView preview; LinearLayout layout; volatile int generation; volatile boolean live, recording; HandlerThread captureThread; Handler capture; volatile boolean rawYuv=true, previewEnabled=false; final java.util.concurrent.atomic.AtomicBoolean previewBusy=new java.util.concurrent.atomic.AtomicBoolean(); final java.util.concurrent.ExecutorService renderer=java.util.concurrent.Executors.newSingleThreadExecutor(); java.util.concurrent.atomic.AtomicInteger saved=new java.util.concurrent.atomic.AtomicInteger(), failed=new java.util.concurrent.atomic.AtomicInteger(); long recordStart; TextView stats; long lastPreview; java.util.concurrent.ExecutorService writer=java.util.concurrent.Executors.newSingleThreadExecutor(); java.util.concurrent.Semaphore slots=new java.util.concurrent.Semaphore(3); ArrayList<Probe> probes=new ArrayList<>();
  void log(String s){Log.i("XRProbe",s);if(Looper.myLooper()==Looper.getMainLooper())output.append(s+"\n");else h.post(()->output.append(s+"\n"));try(FileWriter w=new FileWriter(new File(getFilesDir(),"report.txt"),true)){w.write(s+"\n");}catch(Exception e){Log.e("XRProbe","write",e);}}
  void button(String s,Runnable r){Button b=new Button(this);b.setText(s);b.setOnClickListener(v->r.run());layout.addView(b);}
- public void onCreate(Bundle b){super.onCreate(b);manager=getSystemService(CameraManager.class);sensors=getSystemService(android.hardware.SensorManager.class);captureThread=new HandlerThread("XRFrames");captureThread.start();capture=new Handler(captureThread.getLooper());ScrollView scroll=new ScrollView(this);layout=new LinearLayout(this);layout.setOrientation(1);scroll.addView(layout);setContentView(scroll);button("V4.9 Room scan (60 sec)",()->openSceneMesh(true,60));button("V4.9 Extended scan (90 sec)",()->openSceneMesh(true,90));button("V4.9 Quick scan (30 sec)",()->openSceneMesh(true,30));button("Native OpenXR scene mesh only (30 sec)",()->openSceneMesh(false,30));button("Show native mesh report",()->showNativeMesh());button("Export native mesh ZIP",()->exportNativeMesh());button("Jetpack XR spatial probe",()->{stop();startActivity(new android.content.Intent(this,SpatialActivity.class));});button("Enumerate cameras",()->enumerate());button("Test camera 0",()->test("0"));button("Test camera 2",()->test("2"));button("Test 0 + 2",()->test("0","2"));button("Test camera 3 DEPTH16",()->test("3"));button("Test camera 1",()->test("1"));button("Live RGB 0",()->startLive("0"));button("Live RGB 2",()->startLive("2"));button("Live DEPTH16",()->startLive("3"));button("Live RAW_DEPTH",()->startLive("3raw"));button("Start recording",()->{if(exporting||recording||!live||probes.isEmpty()||probes.get(0).frames==0){log("Start a live camera first");return;}saved.set(0);failed.set(0);recordStart=SystemClock.elapsedRealtime();sessionDir=new File(getFilesDir(),"session_"+System.currentTimeMillis());if(!sessionDir.mkdirs()){log("Session directory creation failed");return;}startPose();recording=true;log("Recording started "+sessionDir.getName());});button("Stop recording",()->{recording=false;stopPose();log("Recording stopped; saved="+saved.get()+" failed="+failed.get());});button("Toggle YUV / JPEG",()->{if(!recording){rawYuv=!rawYuv;log("Native YUV="+rawYuv);}});Switch toggle=new Switch(this);toggle.setText("Live preview (optional)");toggle.setChecked(false);toggle.setOnCheckedChangeListener((v,on)->{previewEnabled=on;preview.setVisibility(on?android.view.View.VISIBLE:android.view.View.GONE);if(!on)preview.setImageDrawable(null);log("Preview="+on);});layout.addView(toggle);button("Stop",()->stop());stats=new TextView(this);layout.addView(stats);button("Export diagnostics only",()->exportZip(true));button("Export latest session",()->exportZip(false));exportStatus=new TextView(this);layout.addView(exportStatus);preview=new ImageView(this);preview.setVisibility(android.view.View.GONE);layout.addView(preview,new LinearLayout.LayoutParams(-1,480));output=new TextView(this);layout.addView(output);if(checkSelfPermission("android.permission.CAMERA")!=PackageManager.PERMISSION_GRANTED)requestPermissions(new String[]{"android.permission.CAMERA"},1);else enumerate();}
+ public void onCreate(Bundle b){super.onCreate(b);manager=getSystemService(CameraManager.class);sensors=getSystemService(android.hardware.SensorManager.class);captureThread=new HandlerThread("XRFrames");captureThread.start();capture=new Handler(captureThread.getLooper());ScrollView scroll=new ScrollView(this);layout=new LinearLayout(this);layout.setOrientation(1);scroll.addView(layout);setContentView(scroll);button("V5.1 Raw stereo depth 10 FPS (60 sec)",()->openRawDepthRecording(60,100));button("V5.1 Raw stereo depth 10 FPS (30 sec)",()->openRawDepthRecording(30,100));button("V4.9 Room scan (60 sec)",()->openSceneMesh(true,60));button("V4.9 Extended scan (90 sec)",()->openSceneMesh(true,90));button("V4.9 Quick scan (30 sec)",()->openSceneMesh(true,30));button("Native OpenXR scene mesh only (30 sec)",()->openSceneMesh(false,30));button("Show native mesh report",()->showNativeMesh());button("Export native mesh ZIP",()->exportNativeMesh());button("Jetpack XR spatial probe",()->{stop();startActivity(new android.content.Intent(this,SpatialActivity.class));});button("Enumerate cameras",()->enumerate());button("Test camera 0",()->test("0"));button("Test camera 2",()->test("2"));button("Test 0 + 2",()->test("0","2"));button("Test camera 3 DEPTH16",()->test("3"));button("Test camera 1",()->test("1"));button("Live RGB 0",()->startLive("0"));button("Live RGB 2",()->startLive("2"));button("Live DEPTH16",()->startLive("3"));button("Live RAW_DEPTH",()->startLive("3raw"));button("Start recording",()->{if(exporting||recording||!live||probes.isEmpty()||probes.get(0).frames==0){log("Start a live camera first");return;}saved.set(0);failed.set(0);recordStart=SystemClock.elapsedRealtime();sessionDir=new File(getFilesDir(),"session_"+System.currentTimeMillis());if(!sessionDir.mkdirs()){log("Session directory creation failed");return;}startPose();recording=true;log("Recording started "+sessionDir.getName());});button("Stop recording",()->{recording=false;stopPose();log("Recording stopped; saved="+saved.get()+" failed="+failed.get());});button("Toggle YUV / JPEG",()->{if(!recording){rawYuv=!rawYuv;log("Native YUV="+rawYuv);}});Switch toggle=new Switch(this);toggle.setText("Live preview (optional)");toggle.setChecked(false);toggle.setOnCheckedChangeListener((v,on)->{previewEnabled=on;preview.setVisibility(on?android.view.View.VISIBLE:android.view.View.GONE);if(!on)preview.setImageDrawable(null);log("Preview="+on);});layout.addView(toggle);button("Stop",()->stop());stats=new TextView(this);layout.addView(stats);button("Export diagnostics only",()->exportZip(true));button("Export latest session",()->exportZip(false));exportStatus=new TextView(this);layout.addView(exportStatus);preview=new ImageView(this);preview.setVisibility(android.view.View.GONE);layout.addView(preview,new LinearLayout.LayoutParams(-1,480));output=new TextView(this);layout.addView(output);if(checkSelfPermission("android.permission.CAMERA")!=PackageManager.PERMISSION_GRANTED)requestPermissions(new String[]{"android.permission.CAMERA"},1);else enumerate();}
 
+ void openRawDepthRecording(int seconds,int intervalMs){
+  if(exporting)return;
+  stop();
+  if(checkSelfPermission("android.permission.SCENE_UNDERSTANDING_FINE")!=PackageManager.PERMISSION_GRANTED){
+   requestPermissions(new String[]{"android.permission.SCENE_UNDERSTANDING_FINE"},73);
+   Toast.makeText(this,"Grant scene understanding, then press the raw depth button again.",Toast.LENGTH_LONG).show();
+   return;
+  }
+  new AlertDialog.Builder(this).setTitle("Record V5.1 raw stereo depth?")
+   .setMessage("Records unfiltered stereo float32 depth + uint8 confidence (target "+intervalMs+" ms interval) and 90+ Hz VIEW-in-LOCAL poses for up to "+seconds+" seconds, guarded by a 128 MiB RAM queue cap and 1.5 GiB free-disk floor. Stay seated and look around slowly. Press Back to stop early.")
+   .setNegativeButton("Cancel",null).setPositiveButton("Start recording",(d,w)->startActivity(new android.content.Intent(this,MeshActivity.class).putExtra(MeshActivity.EXTRA_MODE,MeshActivity.MODE_RAW_DEPTH).putExtra("seconds",seconds).putExtra(MeshActivity.EXTRA_INTERVAL_MS,intervalMs))).show();
+ }
  void openSceneMesh(boolean combined,int seconds){
   if(exporting)return;
   stop();
@@ -18,32 +30,42 @@ public class MainActivity extends Activity {
    .setMessage("A native OpenXR session will run for about "+seconds+" seconds, followed by geometry processing. Wait until capture finishes before exporting. Stay seated, look slowly around the room, and do not walk. If passthrough is unavailable, press Home or remove the headset. Geometry is stored privately on your headset; only export if you choose to share it.")
    .setNegativeButton("Cancel",null).setPositiveButton("Start capture",(d,w)->startActivity(new android.content.Intent(this,MeshActivity.class).putExtra("combined",combined).putExtra("seconds",seconds))).show();
  }
+ static long captureTimestamp(File dir){
+  String name=dir.getName();
+  int idx=name.lastIndexOf('_');
+  if(idx>=0&&idx+1<name.length()){
+   try{return Long.parseLong(name.substring(idx+1));}catch(NumberFormatException ignored){}
+  }
+  return dir.lastModified();
+ }
  File newestNativeMesh(){
-  File[] dirs=getFilesDir().listFiles(f->f.isDirectory()&&f.getName().startsWith("native_mesh_"));
+  File[] dirs=getFilesDir().listFiles(f->f.isDirectory()&&(f.getName().startsWith("native_mesh_")||f.getName().startsWith("raw_depth_")));
   if(dirs==null||dirs.length==0)return null;
-  Arrays.sort(dirs,Comparator.comparing(File::getName).reversed());
+  Arrays.sort(dirs,Comparator.comparingLong(MainActivity::captureTimestamp).reversed());
   return dirs[0];
  }
  void showNativeMesh(){
   File dir=newestNativeMesh();
-  if(dir==null){log("Run native mesh capture first");return;}
+  if(dir==null){log("Run native mesh or raw depth capture first");return;}
   File f=new File(dir,"report.txt");
-  try{log("Native mesh: "+dir.getName()+"\n"+new String(java.nio.file.Files.readAllBytes(f.toPath()),java.nio.charset.StandardCharsets.UTF_8));}catch(Exception e){log("Native mesh report unavailable: "+e);}
+  try{log("Native capture: "+dir.getName()+"\n"+new String(java.nio.file.Files.readAllBytes(f.toPath()),java.nio.charset.StandardCharsets.UTF_8));}catch(Exception e){log("Native report unavailable: "+e);}
  }
  File selectedNativeMesh;
  void exportNativeMesh(){
   if(exporting)return;
   File dir=newestNativeMesh();
-  if(dir==null){log("Run native mesh capture first");return;}
+  if(dir==null){log("Run native mesh or raw depth capture first");return;}
   if(new File(dir,"capture_in_progress").exists()){log("Capture or reconstruction still in progress. Wait for it to finish.");return;}
-  if(!new File(dir,"report.txt").isFile()){log("No completed mesh report. Run capture again.");return;}
+  if(!new File(dir,"report.txt").isFile()){log("No completed capture report. Run capture again.");return;}
   new AlertDialog.Builder(this).setTitle("Export private room data?")
    .setMessage("The ZIP may reveal the layout and objects in your room. Save or share it only with people you trust.")
    .setNegativeButton("Cancel",null).setPositiveButton("Choose file",(d,w)->{
     selectedNativeMesh=dir;exporting=true;
     android.content.Intent i=new android.content.Intent(android.content.Intent.ACTION_CREATE_DOCUMENT);
     i.setType("application/zip");i.addCategory(android.content.Intent.CATEGORY_OPENABLE);
-    i.putExtra(android.content.Intent.EXTRA_TITLE,"XRNativeMesh-"+dir.getName().substring("native_mesh_".length())+".zip");
+    boolean isRaw=dir.getName().startsWith("raw_depth_");
+    String suffix=isRaw?dir.getName().substring("raw_depth_".length()):dir.getName().substring("native_mesh_".length());
+    i.putExtra(android.content.Intent.EXTRA_TITLE,(isRaw?"XRRawDepth-":"XRNativeMesh-")+suffix+".zip");
     startActivityForResult(i,43);
    }).show();
  }
@@ -54,7 +76,7 @@ public class MainActivity extends Activity {
   exporter.execute(()->{File tmp=null;try{
    tmp=File.createTempFile("native-mesh-",".zip",getCacheDir());
    try(java.util.zip.ZipOutputStream z=new java.util.zip.ZipOutputStream(new BufferedOutputStream(new FileOutputStream(tmp)))){
-    File[] nativeFiles=dir.listFiles(f->f.isFile()&&(Arrays.asList("report.txt","scene_mesh.ply","submeshes.csv","native_depth.ply","hybrid_cloud.ply","tsdf_mesh.ply","tsdf_cloud.ply","combined_height.ply","combined_provenance.ply","combined_semantic.ply","depth_frames.csv").contains(f.getName())||f.getName().matches("depth_frame_[0-9]+_(left|right)_(raw|smooth)\\.(f32|u8)")));
+    File[] nativeFiles=dir.listFiles(f->f.isFile()&&(Arrays.asList("report.txt","scene_mesh.ply","submeshes.csv","native_depth.ply","hybrid_cloud.ply","tsdf_mesh.ply","tsdf_cloud.ply","combined_height.ply","combined_provenance.ply","combined_semantic.ply","depth_frames.csv","raw_depth_frames.csv","poses_view.csv").contains(f.getName())||f.getName().matches("depth_frame_[0-9]+_(left|right)_(raw|smooth)\\.(f32|u8)")));
     if(nativeFiles==null)throw new IOException("Cannot list native files");
     Arrays.sort(nativeFiles,Comparator.comparing(File::getName));
     for(File f:nativeFiles){
