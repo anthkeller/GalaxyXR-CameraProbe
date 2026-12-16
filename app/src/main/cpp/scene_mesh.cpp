@@ -6,10 +6,14 @@
 #include <openxr/openxr_platform.h>
 #include "android_depth_compat.h"
 #include "AsyncDatasetWriter.h"
+#include "DatasetManifest.h"
 #include "PoseHistory.h"
 #include "hybrid_fusion.h"
 #include "tsdf_fusion.h"
 #include "room_mesh.h"
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -758,10 +762,52 @@ static bool validDepthView(const XrDepthViewANDROID& view){
         f.angleRight>f.angleLeft&&f.angleUp>f.angleDown;
 }
 
-static void runRawDepthRecording(JNIEnv* env,jobject activity,const std::string& dir,int duration,int intervalMs,std::ofstream& log){
+static std::string readAndroidProp(const char* key){
+#ifdef __ANDROID__
+ char value[PROP_VALUE_MAX]={0};
+ const int len=__system_property_get(key,value);
+ if(len>0)return std::string(value,static_cast<size_t>(len));
+#else
+ (void)key;
+#endif
+ return "unknown";
+}
+
+static std::string xrVersionString(XrVersion v){
+ std::ostringstream ss;
+ ss<<XR_VERSION_MAJOR(v)<<'.'<<XR_VERSION_MINOR(v)<<'.'<<XR_VERSION_PATCH(v);
+ return ss.str();
+}
+
+#ifndef XRPROBE_GIT_COMMIT_SHA
+#define XRPROBE_GIT_COMMIT_SHA "unknown"
+#endif
+#ifndef XRPROBE_BASELINE_COMMIT_SHA
+#define XRPROBE_BASELINE_COMMIT_SHA "e5ca4905a2f79c5d17cc3b3999011e74ea11535a"
+#endif
+
+static void runRawDepthRecording(JNIEnv* env,jobject activity,const std::string& dir,int duration,int intervalMs,xrprobe::DatasetManifest& manifest,std::ofstream& log){
  XrResources x;
+ manifest.gitCommitSha=XRPROBE_GIT_COMMIT_SHA;
+ manifest.baselineCommitSha=XRPROBE_BASELINE_COMMIT_SHA;
+ manifest.deviceManufacturer=readAndroidProp("ro.product.manufacturer");
+ manifest.deviceModel=readAndroidProp("ro.product.model");
+ manifest.deviceName=readAndroidProp("ro.product.device");
+ manifest.androidRelease=readAndroidProp("ro.build.version.release");
+ manifest.androidSdkInt=readAndroidProp("ro.build.version.sdk");
+ manifest.buildFingerprint=readAndroidProp("ro.build.fingerprint");
+ manifest.binaryEndianness=xrprobe::detectHostEndianness();
+ manifest.requestedDurationSeconds=duration;
+ manifest.requestedIntervalMs=intervalMs;
+ manifest.requestedDepthFps=(intervalMs>0)?(1000.0/double(intervalMs)):0.0;
+ manifest.ramQueueCapBytes=xrprobe::kDefaultMaxQueueBytes;
+ manifest.minFreeDiskBytes=xrprobe::kDefaultMinFreeDiskBytes;
+
  setRecordingStatus("Initializing V5.1 raw stereo depth recording...");
  log<<"V5.1 P0 raw stereo depth recording mode\n"
+    <<"GitCommit="<<manifest.gitCommitSha<<" BaselineCommit="<<manifest.baselineCommitSha<<"\n"
+    <<"Device="<<manifest.deviceManufacturer<<" "<<manifest.deviceModel
+    <<" Android="<<manifest.androidRelease<<" (SDK "<<manifest.androidSdkInt<<")\n"
     <<"Requested durationSeconds="<<duration<<" targetIntervalMs="<<intervalMs
     <<" ramQueueCapBytes="<<xrprobe::kDefaultMaxQueueBytes
     <<" minFreeDiskBytes="<<xrprobe::kDefaultMinFreeDiskBytes<<"\n";
@@ -775,28 +821,34 @@ static void runRawDepthRecording(JNIEnv* env,jobject activity,const std::string&
  if(!writer.start(writerCfg))throw std::runtime_error("AsyncDatasetWriter start failed");
 
  const auto initWriterStats=writer.stats();
+ manifest.writerInitialFreeDiskBytes=initWriterStats.initialFreeDiskBytes;
+ manifest.writerLastFreeDiskBytes=initWriterStats.lastFreeDiskBytes;
+ manifest.writerDiskFloorTripped=initWriterStats.diskFloorTripped;
+ manifest.writerStatvfsError=initWriterStats.statvfsError;
  log<<"AsyncDatasetWriter started: initialFreeDiskBytes="<<initWriterStats.initialFreeDiskBytes
     <<" statvfsError="<<int(initWriterStats.statvfsError)
     <<" diskFloorTripped="<<int(initWriterStats.diskFloorTripped)<<"\n";
  log.flush();
  if(writer.isDiskFloorTripped()){
   writer.stop();
+  manifest.completionStatus="aborted_disk_floor";
   setRecordingStatus("Aborted: free disk space below 1.5 GiB floor");
   throw std::runtime_error("Insufficient free disk space (below 1.5 GiB statvfs floor)");
  }
 
  const uint32_t posesCsvId=writer.openCsvStream(
   "poses_view.csv",
-  "seq,xr_time_ns,host_steady_ns,location_flags,position_valid,orientation_valid,position_tracked,orientation_tracked,tx,ty,tz,qx,qy,qz,qw");
+  "seq,pose_xr_time_ns,pose_sample_steady_ns,location_flags,position_valid,orientation_valid,position_tracked,orientation_tracked,tx,ty,tz,qx,qy,qz,qw");
  const uint32_t depthCsvId=writer.openCsvStream(
   "raw_depth_frames.csv",
-  "frame,eye,depth_stream,exposure_xr_time_ns,predicted_display_xr_time_ns,host_steady_ns,width,height,"
+  "frame,eye,depth_stream,stereo_exposure_xr_time_ns,predicted_display_xr_time_ns,acquire_steady_ns,width,height,"
   "depth_tx,depth_ty,depth_tz,depth_qx,depth_qy,depth_qz,depth_qw,"
   "fov_left,fov_right,fov_up,fov_down,confidence_available,finite_positive_pixels,depth_file,confidence_file,"
-  "pose_query_xr_time_ns,view_pose_source,view_pose_valid,view_pose_xr_result,view_pose_flags,"
+  "view_pose_query_xr_time_ns,view_pose_resolved_xr_time_ns,view_pose_lower_xr_time_ns,view_pose_upper_xr_time_ns,"
+  "view_pose_source,view_pose_valid,view_pose_xr_result,view_pose_flags,"
   "view_pose_bracket_span_ns,view_pose_offset_before_ns,view_pose_offset_after_ns,"
   "view_pose_nearest_offset_ns,view_pose_boundary_offset_ns,view_pose_alpha,"
-  "view_tx,view_ty,view_tz,view_qx,view_qy,view_qz,view_qw");
+  "view_tx,view_ty,view_tz,view_qx,view_qy,view_qz,view_qw,disk_write_steady_ns");
  if(!posesCsvId||!depthCsvId){
   writer.stop();
   throw std::runtime_error("Failed to open CSV streams in AsyncDatasetWriter");
@@ -811,7 +863,11 @@ static void runRawDepthRecording(JNIEnv* env,jobject activity,const std::string&
  std::vector<XrExtensionProperties> exts(count,{XR_TYPE_EXTENSION_PROPERTIES});
  check(xrEnumerateInstanceExtensionProperties(nullptr,count,&count,exts.data()),"enumerate extensions");
  auto has=[&](const char* name){return std::any_of(exts.begin(),exts.end(),[&](auto& e){return !std::strcmp(e.extensionName,name);});};
- for(auto& e:exts)log<<e.extensionName<<" revision "<<e.extensionVersion<<'\n';
+ manifest.supportedExtensions.reserve(exts.size());
+ for(auto& e:exts){
+  log<<e.extensionName<<" revision "<<e.extensionVersion<<'\n';
+  manifest.supportedExtensions.push_back({e.extensionName,e.extensionVersion});
+ }
 
  const char* depthExtension="XR_ANDROID_depth_texture";
  log<<"Extension XR_ANDROID_depth_texture="<<int(has(depthExtension))
@@ -819,6 +875,7 @@ static void runRawDepthRecording(JNIEnv* env,jobject activity,const std::string&
  log.flush();
  if(!has(depthExtension)){
   writer.stop();
+  manifest.completionStatus="unsupported_extension";
   log<<"XR_ANDROID_depth_texture extension NOT advertised\n";
   return;
  }
@@ -831,6 +888,7 @@ static void runRawDepthRecording(JNIEnv* env,jobject activity,const std::string&
   depthExtension
  };
  for(auto name:names)if(!has(name))throw std::runtime_error(std::string("Missing extension ")+name);
+ manifest.enabledExtensions.assign(names.begin(),names.end());
 
  XrInstanceCreateInfoAndroidKHR ai{XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR};
  ai.applicationVM=vm;ai.applicationActivity=activity;
@@ -841,13 +899,27 @@ static void runRawDepthRecording(JNIEnv* env,jobject activity,const std::string&
  ci.enabledExtensionCount=static_cast<uint32_t>(names.size());ci.enabledExtensionNames=names.data();
  check(xrCreateInstance(&ci,&x.instance),"xrCreateInstance");
 
+ XrInstanceProperties ip{XR_TYPE_INSTANCE_PROPERTIES};
+ if(XR_SUCCEEDED(xrGetInstanceProperties(x.instance,&ip))){
+  manifest.openxrRuntimeName=ip.runtimeName;
+  manifest.openxrRuntimeVersion=xrVersionString(ip.runtimeVersion);
+  log<<"OpenXR runtime="<<manifest.openxrRuntimeName<<" version="<<manifest.openxrRuntimeVersion<<"\n";
+ }
+
  XrSystemGetInfo gi{XR_TYPE_SYSTEM_GET_INFO};gi.formFactor=XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
  XrSystemId system=XR_NULL_SYSTEM_ID;check(xrGetSystem(x.instance,&gi,&system),"xrGetSystem");
  XrSystemDepthTrackingPropertiesANDROID dp{XR_TYPE_SYSTEM_DEPTH_TRACKING_PROPERTIES_ANDROID};
  XrSystemProperties sp{XR_TYPE_SYSTEM_PROPERTIES};sp.next=&dp;
  check(xrGetSystemProperties(x.instance,system,&sp),"xrGetSystemProperties");
- log<<"System "<<sp.systemName<<"\nsupportsDepthTracking="<<dp.supportsDepthTracking<<'\n';log.flush();
- if(!dp.supportsDepthTracking){writer.stop();return;}
+ manifest.openxrSystemName=sp.systemName;
+ manifest.openxrVendorId=sp.vendorId;
+ manifest.supportsDepthTracking=(dp.supportsDepthTracking!=0);
+ log<<"System "<<sp.systemName<<" vendorId="<<sp.vendorId<<"\nsupportsDepthTracking="<<dp.supportsDepthTracking<<'\n';log.flush();
+ if(!dp.supportsDepthTracking){
+  writer.stop();
+  manifest.completionStatus="unsupported_depth_tracking";
+  return;
+ }
 
  auto graphics=proc<PFN_xrGetOpenGLESGraphicsRequirementsKHR>(x.instance,"xrGetOpenGLESGraphicsRequirementsKHR");
  XrGraphicsRequirementsOpenGLESKHR req{XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_ES_KHR};
@@ -886,7 +958,8 @@ static void runRawDepthRecording(JNIEnv* env,jobject activity,const std::string&
  xrprobe::PoseHistoryConfig poseCfg;
  poseCfg.capacity=8192;
  poseCfg.maxBracketSpanNs=50LL*1000LL*1000LL;
- poseCfg.maxBoundaryClampOffsetNs=5LL*1000LL*1000LL;
+ // Strictly disable silent boundary extrapolation by default.
+ poseCfg.maxBoundaryClampOffsetNs=0;
  xrprobe::PoseHistory poseHistory(poseCfg);
 
  xrprobe::RuntimeLocateFn runtimeLocate=[&](int64_t targetTimeNs){
@@ -902,7 +975,8 @@ static void runRawDepthRecording(JNIEnv* env,jobject activity,const std::string&
 
  RawDepthSwapchain depth;
  bool running=false,done=false,exitRequested=false,depthSetupAttempted=false,captureStarted=false;
- bool diskFloorStopLogged=false;
+ bool diskFloorStopLogged=false,referenceSpaceChangeStopped=false;
+ bool observedConfidence=false,observedRawDepth=false;
  XrSessionState state=XR_SESSION_STATE_UNKNOWN;
  auto start=Clock::now(),deadline=start+std::chrono::seconds(duration+20),captureStart=deadline;
  auto nextDepthAcquire=start,nextStatusLog=start;
@@ -931,6 +1005,7 @@ static void runRawDepthRecording(JNIEnv* env,jobject activity,const std::string&
     const auto* change=reinterpret_cast<const XrEventDataReferenceSpaceChangePending*>(&event);
     if(change->referenceSpaceType==XR_REFERENCE_SPACE_TYPE_LOCAL&&captureStarted){
      log<<"LOCAL reference-space change pending; stopping raw depth recording to preserve coordinate origin\n";
+     referenceSpaceChangeStopped=true;
      cancelled=true;
     }
    }
@@ -957,6 +1032,11 @@ static void runRawDepthRecording(JNIEnv* env,jobject activity,const std::string&
    if(!depthSetupAttempted){
     depthSetupAttempted=true;
     depth.setup(x.instance,x.session,log);
+    manifest.depthWidth=depth.side;
+    manifest.depthHeight=depth.side;
+    manifest.swapchainFlags=depth.flags;
+    manifest.swapchainImageCount=static_cast<uint32_t>(depth.images.size());
+    manifest.depthStreamMode=depth.hasRawStream?"raw":"smooth_fallback";
     captureStart=Clock::now();
     captureStarted=true;
     deadline=captureStart+std::chrono::seconds(duration+5);
@@ -966,14 +1046,14 @@ static void runRawDepthRecording(JNIEnv* env,jobject activity,const std::string&
    }
 
    // 1) Record VIEW-in-LOCAL pose on every OpenXR frame (90+ Hz).
-   const auto frameNow=Clock::now();
-   const int64_t hostSteadyNs=std::chrono::duration_cast<std::chrono::nanoseconds>(frameNow.time_since_epoch()).count();
+   const auto poseSampleNow=Clock::now();
+   const int64_t poseSampleSteadyNs=std::chrono::duration_cast<std::chrono::nanoseconds>(poseSampleNow.time_since_epoch()).count();
    XrSpaceLocation viewLoc{XR_TYPE_SPACE_LOCATION};
    const XrResult locRes=xrLocateSpace(x.viewSpace,x.space,fs.predictedDisplayTime,&viewLoc);
    if(XR_SUCCEEDED(locRes)){
     xrprobe::PoseSample sample{};
     sample.xrTimeNs=static_cast<int64_t>(fs.predictedDisplayTime);
-    sample.hostSteadyNs=hostSteadyNs;
+    sample.hostSteadyNs=poseSampleSteadyNs;
     sample.locationFlags=static_cast<uint64_t>(viewLoc.locationFlags);
     sample.pose.position={viewLoc.pose.position.x,viewLoc.pose.position.y,viewLoc.pose.position.z};
     sample.pose.orientation={viewLoc.pose.orientation.x,viewLoc.pose.orientation.y,viewLoc.pose.orientation.z,viewLoc.pose.orientation.w};
@@ -985,6 +1065,7 @@ static void runRawDepthRecording(JNIEnv* env,jobject activity,const std::string&
    }
 
    // 2) Acquire raw stereo depth at configurable interval (default 100 ms / 10 FPS).
+   const auto frameNow=Clock::now();
    if(depth.active && (intervalMs==0 || frameNow>=nextDepthAcquire)){
     ++depthAttempts;
     XrDepthAcquireInfoANDROID dai{XR_TYPE_DEPTH_ACQUIRE_INFO_ANDROID};
@@ -992,6 +1073,7 @@ static void runRawDepthRecording(JNIEnv* env,jobject activity,const std::string&
     XrDepthAcquireResultANDROID dar{XR_TYPE_DEPTH_ACQUIRE_RESULT_ANDROID};
     dar.views[0].type=XR_TYPE_DEPTH_VIEW_ANDROID;dar.views[1].type=XR_TYPE_DEPTH_VIEW_ANDROID;
     const XrResult dr=depth.acquire(depth.chain,&dai,&dar);
+    const int64_t acquireSteadyNs=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
     if(dr==XR_ERROR_DEPTH_NOT_AVAILABLE_ANDROID){
      ++depthUnavailable;
     }else if(XR_FAILED(dr)){
@@ -1021,24 +1103,30 @@ static void runRawDepthRecording(JNIEnv* env,jobject activity,const std::string&
       }
       if(dar.exposureTimestamp==0)++depthZeroExposure;
       else lastExposure=dar.exposureTimestamp;
-      if(!usingRaw)++depthSmoothFallbackFrames;
+      if(usingRaw)observedRawDepth=true;
+      else ++depthSmoothFallbackFrames;
+      if(confPtr)observedConfidence=true;
 
       const uint64_t frameIdx=depthAccepted++;
       const size_t pixels=size_t(depth.side)*size_t(depth.side);
       const size_t depthBytes=pixels*sizeof(float);
       const size_t confBytes=pixels*sizeof(uint8_t);
 
-      // Historical VIEW-in-LOCAL pose lookup at exposureTimestamp (or predictedDisplayTime if 0).
+      // Strictly query historical VIEW-in-LOCAL pose at dar.exposureTimestamp ONLY.
+      // Never silently substitute fs.predictedDisplayTime (current headset pose)
+      // when exposureTimestamp is 0/missing: lookupPose(0) returns InvalidPose.
       const int64_t poseQueryNs=(dar.exposureTimestamp>0)
                                  ?static_cast<int64_t>(dar.exposureTimestamp)
-                                 :static_cast<int64_t>(fs.predictedDisplayTime);
+                                 :0;
       const xrprobe::PoseLookupResult viewLookup=poseHistory.lookupPose(poseQueryNs,runtimeLocate);
       if(viewLookup.source!=xrprobe::PoseLookupSource::RuntimeLocate && ++poseFallbackLogs<=10){
        log<<"PoseHistory fallback frame="<<frameIdx<<" "<<xrprobe::formatPoseLookupDiagnostic(viewLookup)<<'\n';
       }
 
-      // Copy runtime-owned stereo depth/confidence buffers verbatim (unfiltered)
-      // before the next acquire, and submit files + per-eye CSV rows atomically.
+      // Copy runtime-owned stereo depth/confidence buffers verbatim (unfiltered,
+      // unnormalized, unmodified) before the next acquire, and submit files +
+      // per-eye CSV rows atomically. CSV rows are stamped with disk_write_steady_ns
+      // and published ONLY after all binary files commit successfully.
       std::vector<xrprobe::BinaryFilePayload> files;
       files.reserve(confPtr?4:2);
       std::vector<xrprobe::CsvRowPayload> rows;
@@ -1074,19 +1162,21 @@ static void runRawDepthRecording(JNIEnv* env,jobject activity,const std::string&
        std::ostringstream row;
        row<<std::setprecision(9)
           <<frameIdx<<','<<(eye?"right":"left")<<','<<streamLabel<<','
-          <<dar.exposureTimestamp<<','<<fs.predictedDisplayTime<<','<<hostSteadyNs<<','
+          <<dar.exposureTimestamp<<','<<fs.predictedDisplayTime<<','<<acquireSteadyNs<<','
           <<depth.side<<','<<depth.side<<','
           <<p.x<<','<<p.y<<','<<p.z<<','<<q.x<<','<<q.y<<','<<q.z<<','<<q.w<<','
           <<f.angleLeft<<','<<f.angleRight<<','<<f.angleUp<<','<<f.angleDown<<','
           <<(confPtr?1:0)<<','<<finitePos<<','<<depthFile<<','<<confFile<<','
-          <<poseQueryNs<<','<<xrprobe::poseLookupSourceName(viewLookup.source)<<','
+          <<poseQueryNs<<','<<viewLookup.resolvedTimeNs<<','
+          <<viewLookup.lowerSampleTimeNs<<','<<viewLookup.upperSampleTimeNs<<','
+          <<xrprobe::poseLookupSourceName(viewLookup.source)<<','
           <<(viewLookup.valid?1:0)<<','<<viewLookup.runtimeXrResult<<','<<viewLookup.locationFlags<<','
           <<viewLookup.bracketSpanNs<<','<<viewLookup.offsetBeforeNs<<','<<viewLookup.offsetAfterNs<<','
           <<viewLookup.nearestOffsetNs<<','<<viewLookup.signedBoundaryOffsetNs<<','<<viewLookup.interpAlpha<<','
           <<viewLookup.pose.position.x<<','<<viewLookup.pose.position.y<<','<<viewLookup.pose.position.z<<','
           <<viewLookup.pose.orientation.x<<','<<viewLookup.pose.orientation.y<<','
           <<viewLookup.pose.orientation.z<<','<<viewLookup.pose.orientation.w;
-       rows.push_back({depthCsvId,row.str()});
+       rows.push_back({depthCsvId,row.str(),true});
       }
 
       const auto eq=writer.enqueueAtomicGroup(std::move(files),std::move(rows));
@@ -1130,11 +1220,74 @@ static void runRawDepthRecording(JNIEnv* env,jobject activity,const std::string&
  const double totalSec=captureStarted
   ?std::max(0.001,std::chrono::duration<double>(Clock::now()-captureStart).count())
   :0.0;
+ const double actualDepthFps=(totalSec>0.0)?(double(depthAccepted)/totalSec):0.0;
 
- log<<"Cancelled="<<cancelled<<"\n"
+ // Populate machine-readable dataset_manifest.json fields.
+ manifest.actualDepthFps=actualDepthFps;
+ manifest.actualPoseHz=ps.effectiveHz();
+ manifest.poseMeanDtMs=ps.meanSampleDtMs();
+ manifest.poseMinDtNs=ps.minSampleDtNs;
+ manifest.poseMaxDtNs=ps.maxSampleDtNs;
+ manifest.confidenceAvailable=observedConfidence;
+ if(depthAccepted>0){
+  manifest.depthStreamMode=observedRawDepth?"raw":"smooth_fallback";
+ }
+ manifest.depthAcquireAttempts=depthAttempts;
+ manifest.depthCapturedPairs=depthAccepted;
+ manifest.depthEnqueuedPairs=depthEnqueued;
+ manifest.depthWrittenPairs=ws.writtenGroups;
+ manifest.depthDroppedRamCapPairs=depthDroppedRamCap;
+ manifest.depthDroppedDiskFloorPairs=depthDroppedDiskFloor;
+ manifest.depthDuplicateExposureFrames=depthDuplicateExposure;
+ manifest.depthUnavailableAttempts=depthUnavailable;
+ manifest.depthZeroExposureFrames=depthZeroExposure;
+ manifest.depthAcquireErrors=depthErrors;
+ manifest.depthSmoothFallbackPairs=depthSmoothFallbackFrames;
+ manifest.poseSamplesReceived=ps.totalSamplesReceived;
+ manifest.poseSamplesValidStored=ps.validSamplesStored;
+ manifest.poseSamplesInvalidRejected=ps.invalidSamplesRejected;
+ manifest.poseSamplesNonMonotonic=ps.nonMonotonicSamples;
+ manifest.poseLocateErrors=poseLocateErrors;
+ manifest.poseCsvDropped=poseCsvDropped;
+ manifest.poseLookupsTotal=ps.lookupTotal;
+ manifest.poseLookupRuntimeHits=ps.lookupRuntimeHits;
+ manifest.poseLookupHistoryExact=ps.lookupHistoryExact;
+ manifest.poseLookupHistoryInterpolated=ps.lookupHistoryInterpolated;
+ manifest.poseLookupHistoryExtrapolatedClamped=ps.lookupHistoryExtrapolatedClamped;
+ manifest.poseLookupHistorySpanExceeded=ps.lookupHistorySpanExceeded;
+ manifest.poseLookupInvalidPose=ps.lookupInvalidPose;
+ manifest.poseLookupUnavailable=ps.lookupUnavailable;
+ manifest.poseMaxFallbackBracketSpanNs=ps.maxFallbackBracketSpanNs;
+ manifest.poseMaxFallbackNearestOffsetNs=ps.maxFallbackNearestOffsetNs;
+ manifest.writerWrittenFiles=ws.writtenFiles;
+ manifest.writerWrittenCsvRows=ws.writtenCsvRows;
+ manifest.writerWrittenBytes=ws.writtenBytes;
+ manifest.writerPeakRamBytes=ws.peakRamBytes;
+ manifest.writerPeakQueueUtilizationPct=ws.peakQueueUtilizationPct();
+ manifest.writerIoErrors=ws.ioErrors;
+ manifest.writerDiskFloorTripped=ws.diskFloorTripped;
+ manifest.writerStatvfsError=ws.statvfsError;
+ manifest.writerInitialFreeDiskBytes=ws.initialFreeDiskBytes;
+ manifest.writerLastFreeDiskBytes=ws.lastFreeDiskBytes;
+ manifest.actualDurationSeconds=totalSec;
+ manifest.cancelled=cancelled.load();
+ manifest.referenceSpaceChangeStopped=referenceSpaceChangeStopped;
+ if(diskFloorStopLogged||ws.diskFloorTripped){
+  manifest.completionStatus="stopped_disk_floor";
+ }else if(referenceSpaceChangeStopped){
+  manifest.completionStatus="stopped_reference_space_change";
+ }else if(cancelled.load()){
+  manifest.completionStatus="cancelled";
+ }else if(!captureStarted){
+  manifest.completionStatus="no_active_session";
+ }else{
+  manifest.completionStatus="completed";
+ }
+
+ log<<"Cancelled="<<cancelled<<" completionStatus="<<manifest.completionStatus<<"\n"
     <<"Raw depth summary: elapsedSec="<<std::fixed<<std::setprecision(3)<<totalSec
     <<" attempts="<<depthAttempts<<" acceptedPairs="<<depthAccepted<<" enqueuedPairs="<<depthEnqueued
-    <<" effectiveDepthFps="<<(totalSec>0.0?double(depthAccepted)/totalSec:0.0)
+    <<" writtenPairs="<<ws.writtenGroups<<" effectiveDepthFps="<<actualDepthFps
     <<" unavailable="<<depthUnavailable<<" duplicateExposure="<<depthDuplicateExposure
     <<" zeroExposure="<<depthZeroExposure<<" smoothFallbackFrames="<<depthSmoothFallbackFrames
     <<" errors="<<depthErrors<<" droppedRamCapPairs="<<depthDroppedRamCap
@@ -1145,22 +1298,24 @@ static void runRawDepthRecording(JNIEnv* env,jobject activity,const std::string&
     <<" effectiveHz="<<ps.effectiveHz()<<" meanDtMs="<<ps.meanSampleDtMs()
     <<" minDtNs="<<ps.minSampleDtNs<<" maxDtNs="<<ps.maxSampleDtNs
     <<" lookups="<<ps.lookupTotal<<" runtimeHits="<<ps.lookupRuntimeHits
-    <<" historyExact="<<ps.lookupHistoryExact<<" historySlerpLerp="<<ps.lookupHistorySlerpLerp
-    <<" historyNearestClamped="<<ps.lookupHistoryNearestClamped
-    <<" historySpanExceeded="<<ps.lookupHistorySpanExceeded<<" unavailable="<<ps.lookupUnavailable
+    <<" historyExact="<<ps.lookupHistoryExact<<" historyInterpolated="<<ps.lookupHistoryInterpolated
+    <<" historyExtrapolatedClamped="<<ps.lookupHistoryExtrapolatedClamped
+    <<" historySpanExceeded="<<ps.lookupHistorySpanExceeded<<" invalidPose="<<ps.lookupInvalidPose
+    <<" unavailable="<<ps.lookupUnavailable
     <<" maxFallbackBracketSpanNs="<<ps.maxFallbackBracketSpanNs
     <<" maxFallbackNearestOffsetNs="<<ps.maxFallbackNearestOffsetNs<<"\n"
-    <<"AsyncDatasetWriter summary: writtenFiles="<<ws.writtenFiles<<" writtenCsvRows="<<ws.writtenCsvRows
-    <<" writtenBytes="<<ws.writtenBytes<<" peakRamBytes="<<ws.peakRamBytes
+    <<"AsyncDatasetWriter summary: writtenGroups="<<ws.writtenGroups<<" writtenFiles="<<ws.writtenFiles
+    <<" writtenCsvRows="<<ws.writtenCsvRows<<" writtenBytes="<<ws.writtenBytes
+    <<" peakRamBytes="<<ws.peakRamBytes<<" peakQueueUtilPct="<<ws.peakQueueUtilizationPct()
     <<" droppedRamCapJobs="<<ws.droppedRamCapJobs<<" droppedDiskFloorJobs="<<ws.droppedDiskFloorJobs
     <<" ioErrors="<<ws.ioErrors<<" diskFloorTripped="<<int(ws.diskFloorTripped)
     <<" initialFreeDiskBytes="<<ws.initialFreeDiskBytes<<" lastFreeDiskBytes="<<ws.lastFreeDiskBytes<<"\n"
     <<"Assumptions & API notes: XR_ANDROID_depth_texture enabled without XR_ANDROID_scene_meshing; "
-    <<"unfiltered raw float32 depth and uint8 confidence exported verbatim per eye; "
+    <<"unfiltered raw float32 depth (meters, "<<manifest.binaryEndianness<<") and uint8 confidence exported verbatim per eye; "
     <<"XR_ANDROID_depth_texture rev 1 exposes a single stereo exposureTimestamp shared across both views "
-    <<"while views[0]/views[1] carry independent poses and FOVs; historical xrLocateSpace retention "
-    <<"window is runtime-dependent and falls back to PoseHistory SLERP/LERP with explicit bracket-span/offset logging; "
-    <<"device verification on Galaxy XR is pending.\n";
+    <<"while views[0]/views[1] carry independent poses and FOVs; XrTime and C++ steady_clock are distinct clock domains; "
+    <<"historical xrLocateSpace is queried strictly at exposureTimestamp (never substituting predictedDisplayTime on 0) "
+    <<"and falls back to PoseHistory SLERP/LERP without silent extrapolation; device verification on Galaxy XR is pending.\n";
  log.flush();
  setRecordingStatus("Finished: "+std::to_string(ws.writtenFiles)+" files written");
 }
@@ -1186,14 +1341,25 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_anthkeller_xrcameraprobe_MeshActiv
  std::string result;
  const int clampedDuration=std::clamp(int(duration),5,3600);
  const int clampedInterval=(intervalMs<=0)?0:std::clamp(int(intervalMs),10,5000);
+ xrprobe::DatasetManifest manifest;
+ manifest.requestedDurationSeconds=clampedDuration;
+ manifest.requestedIntervalMs=clampedInterval;
+ manifest.requestedDepthFps=(clampedInterval>0)?(1000.0/double(clampedInterval)):0.0;
+ manifest.gitCommitSha=XRPROBE_GIT_COMMIT_SHA;
+ manifest.baselineCommitSha=XRPROBE_BASELINE_COMMIT_SHA;
  try{
   log<<"Galaxy XR V5.1 P0 raw stereo depth recording\n";
-  runRawDepthRecording(env,activity,dir,clampedDuration,clampedInterval,log);
+  runRawDepthRecording(env,activity,dir,clampedDuration,clampedInterval,manifest,log);
   result="Raw stereo depth recording finished; see report";
  }catch(const std::exception& e){
   result=std::string("Raw stereo depth error: ")+e.what();
+  if(manifest.completionStatus=="incomplete")manifest.completionStatus="failed_error";
+  manifest.errorMessage=e.what();
   log<<result<<'\n';
   setRecordingStatus(result);
+ }
+ if(!xrprobe::writeDatasetManifestAtomic(dir,manifest)){
+  log<<"WARNING: Failed to write dataset_manifest.json\n";
  }
  log.flush();return env->NewStringUTF(result.c_str());
 }

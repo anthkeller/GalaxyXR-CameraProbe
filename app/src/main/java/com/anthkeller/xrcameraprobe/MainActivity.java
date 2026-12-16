@@ -76,7 +76,7 @@ public class MainActivity extends Activity {
   exporter.execute(()->{File tmp=null;try{
    tmp=File.createTempFile("native-mesh-",".zip",getCacheDir());
    try(java.util.zip.ZipOutputStream z=new java.util.zip.ZipOutputStream(new BufferedOutputStream(new FileOutputStream(tmp)))){
-    File[] nativeFiles=dir.listFiles(f->f.isFile()&&(Arrays.asList("report.txt","scene_mesh.ply","submeshes.csv","native_depth.ply","hybrid_cloud.ply","tsdf_mesh.ply","tsdf_cloud.ply","combined_height.ply","combined_provenance.ply","combined_semantic.ply","depth_frames.csv","raw_depth_frames.csv","poses_view.csv").contains(f.getName())||f.getName().matches("depth_frame_[0-9]+_(left|right)_(raw|smooth)\\.(f32|u8)")));
+    File[] nativeFiles=dir.listFiles(f->f.isFile()&&(Arrays.asList("report.txt","dataset_manifest.json","scene_mesh.ply","submeshes.csv","native_depth.ply","hybrid_cloud.ply","tsdf_mesh.ply","tsdf_cloud.ply","combined_height.ply","combined_provenance.ply","combined_semantic.ply","depth_frames.csv","raw_depth_frames.csv","poses_view.csv").contains(f.getName())||f.getName().matches("depth_frame_[0-9]+_(left|right)_(raw|smooth)\\.(f32|u8)")));
     if(nativeFiles==null)throw new IOException("Cannot list native files");
     Arrays.sort(nativeFiles,Comparator.comparing(File::getName));
     for(File f:nativeFiles){
