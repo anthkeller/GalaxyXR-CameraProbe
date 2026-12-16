@@ -23,6 +23,8 @@ jobs:
           /tmp/test_tsdf
           g++ -std=c++17 -O2 -Wall -Wextra -Werror -Iapp/src/main/cpp tools/test_room_mesh.cpp -o /tmp/test_room_mesh
           /tmp/test_room_mesh
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread -Iapp/src/main/cpp app/src/main/cpp/AsyncDatasetWriter.cpp tools/test_async_dataset_writer.cpp -o /tmp/test_async_dataset_writer
+          /tmp/test_async_dataset_writer
       - run: gradle assembleDebug --stacktrace
       - uses: actions/upload-artifact@v4
         with:
